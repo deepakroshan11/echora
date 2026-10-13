@@ -29,7 +29,7 @@ class Job(Base):
     id              = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     status          = Column(String, nullable=False, default="queued")   # queued|processing|complete|error
     stage           = Column(String, nullable=True)   # human-readable pipeline stage label
-    source_lang     = Column(String, nullable=True)   # detected by Whisper (not hardcoded)
+    source_lang     = Column(String, nullable=False, default="auto")   # detected by Whisper (updated during transcription)
     target_lang     = Column(String, nullable=False)
     video_path      = Column(String, nullable=True)
     output_path     = Column(String, nullable=True)
@@ -74,7 +74,7 @@ def create_job(db, target_lang: str, video_path: str, target_gender: str = "auto
         id=str(uuid.uuid4()),
         status="queued",
         stage="queued",
-        source_lang=None,   # will be set by Whisper during processing
+        source_lang="auto",   # initialized to 'auto'; Whisper updates this upon audio detection
         target_lang=target_lang,
         video_path=video_path,
         target_gender=target_gender,
