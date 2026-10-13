@@ -299,7 +299,8 @@ def resolve_backend(lang_code: str) -> tuple[ModelBackend, bool, str]:
             return ModelBackend.INDICF5, True, ind_state.version
 
         # IndicF5 unavailable — check fallback policy
-        if INDIC_FALLBACK_MODE == "chatterbox":
+        fallback_mode = os.environ.get("ECHORA_INDIC_FALLBACK", INDIC_FALLBACK_MODE).strip().lower()
+        if fallback_mode == "chatterbox":
             cb_state = _load_chatterbox()
             if cb_state.available:
                 logger.warning(
