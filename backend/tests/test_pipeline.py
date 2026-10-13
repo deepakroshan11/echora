@@ -314,7 +314,8 @@ class TestVoiceCloning:
 
 class TestAPIEndpoints:
     @pytest.fixture(scope="class")
-    def client(self):
+    @classmethod
+    def client(cls):
         # Use in-memory SQLite for tests
         os.environ["DB_PATH"] = ":memory:"
         with patch("services.transcribe._model"):
