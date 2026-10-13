@@ -110,25 +110,29 @@ def get_duration(media_path: str) -> float:
         return 0.0
 
 
-def replace_audio(video_path: str, new_audio_path: str, output_path: str | None = None) -> str:
+def replace_audio(
+    video_path: str,
+    new_audio_path: str,
+    output_path: str | None = None,
+    speech_start: float = 0.0,
+    speech_dur: float = 0.0,
+) -> str:
     """
-    Replace the audio track of video_path with new_audio_path.
-    - Video stream is COPIED (no re-encode) for speed.
-    - Audio stream is re-encoded to AAC for broad compatibility.
-    - If the new audio is shorter than the video, the video is trimmed to match.
-    - If the new audio is longer, it is trimmed to the original video duration.
+    Replace the audio track of video_path with new_audio_path with precision voice sync.
+    - Synchronizes speech onset with speech_start (when speaker begins talking).
+    - Dynamically matches speech tempo/cadence within natural range (0.75x - 1.35x).
+    - Preserves exact video duration with seamless audio padding.
+    - Video stream is COPIED (no re-encode) when possible for maximum speed and quality.
 
     Args:
-        video_path:      Source video file (original).
+        video_path:      Source video file.
         new_audio_path:  WAV file with the dubbed audio.
         output_path:     Destination for the output .mp4.
-                         If None, saved in OUTPUTS_DIR.
+        speech_start:    Timestamp (sec) where speaker starts speaking in original video.
+        speech_dur:      Active speech duration (sec) in original video.
 
     Returns:
         Path to the remuxed .mp4 file.
-
-    Raises:
-        RuntimeError: If ffmpeg exits with a non-zero status.
     """
     if output_path is None:
         base = os.path.splitext(os.path.basename(video_path))[0]
@@ -136,21 +140,36 @@ def replace_audio(video_path: str, new_audio_path: str, output_path: str | None 
 
     video_dur = get_duration(video_path)
     audio_dur = get_duration(new_audio_path)
+    speech_start = max(0.0, float(speech_start or 0.0))
 
-    logger.info(f"Remuxing video (dur={video_dur:.1f}s) + dubbed audio (dur={audio_dur:.1f}s) → '{output_path}'")
+    logger.info(
+        f"Remuxing & voice syncing video (dur={video_dur:.2f}s) + audio (dur={audio_dur:.2f}s, "
+        f"speech_start={speech_start:.2f}s) → '{output_path}'"
+    )
 
     try:
-        # If audio and video durations differ slightly, adjust tempo to sync
-        audio_input = ffmpeg.input(new_audio_path)
+        audio_stream = ffmpeg.input(new_audio_path)
+        use_dur = video_dur if video_dur > 0 else (audio_dur + speech_start)
+
+        # 1. Pacing & Cadence Synchronization
         if video_dur > 0 and audio_dur > 0:
-            tempo_ratio = audio_dur / video_dur
-            # Clamp tempo adjustment to safe range (0.85x to 1.25x)
-            if 0.85 <= tempo_ratio <= 1.25 and abs(tempo_ratio - 1.0) > 0.05:
-                logger.info(f"Applying tempo sync factor: {tempo_ratio:.2f}x")
-                audio_input = audio_input.filter("atempo", tempo_ratio)
+            target_speaking_window = max(1.0, video_dur - speech_start)
+            tempo_ratio = audio_dur / target_speaking_window
+            # Natural speech pacing adjustment clamp (0.75x to 1.35x)
+            if 0.75 <= tempo_ratio <= 1.35 and abs(tempo_ratio - 1.0) > 0.03:
+                logger.info(f"Voice sync: Applying tempo pacing factor {tempo_ratio:.3f}x")
+                audio_stream = audio_stream.filter("atempo", round(tempo_ratio, 3))
+
+        # 2. Speech Onset Delay (sync with speaker mouth opening)
+        if speech_start >= 0.06:
+            delay_ms = int(speech_start * 1000)
+            logger.info(f"Voice sync: Delaying audio by {delay_ms}ms to match mouth onset")
+            audio_stream = audio_stream.filter("adelay", f"{delay_ms}|{delay_ms}")
+
+        # 3. Seamless ambient pad to fill video duration cleanly
+        audio_stream = audio_stream.filter("apad")
 
         video_in = ffmpeg.input(video_path)
-        use_dur = video_dur if video_dur > 0 else audio_dur
 
         kwargs = {
             "vcodec": "copy",
@@ -165,7 +184,7 @@ def replace_audio(video_path: str, new_audio_path: str, output_path: str | None 
                 ffmpeg
                 .output(
                     video_in.video,
-                    audio_input,
+                    audio_stream,
                     output_path,
                     **kwargs,
                 )
@@ -190,7 +209,7 @@ def replace_audio(video_path: str, new_audio_path: str, output_path: str | None 
                 ffmpeg
                 .output(
                     video_in.video,
-                    audio_input,
+                    audio_stream,
                     output_path,
                     **fallback_kwargs,
                 )
@@ -201,5 +220,6 @@ def replace_audio(video_path: str, new_audio_path: str, output_path: str | None 
         err_msg = exc.stderr.decode(errors="replace") if getattr(exc, "stderr", None) else str(exc)
         raise RuntimeError(f"ffmpeg remux failed: {err_msg}") from exc
 
-    logger.info(f"Remux complete: '{output_path}'.")
+    logger.info(f"Remux & voice sync complete: '{output_path}'.")
     return output_path
+

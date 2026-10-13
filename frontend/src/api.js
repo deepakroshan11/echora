@@ -25,12 +25,14 @@ export async function fetchLanguages() {
  * Upload a video file and start the dubbing job.
  * @param {File} videoFile
  * @param {string} targetLanguage  — BCP-47 code (e.g. "en", "hi")
+ * @param {string} gender          — 'auto' | 'male' | 'female'
  * @returns {Promise<string>} job_id
  */
-export async function uploadVideo(videoFile, targetLanguage) {
+export async function uploadVideo(videoFile, targetLanguage, gender = "auto") {
   const formData = new FormData();
   formData.append("video", videoFile);
   formData.append("target_language", targetLanguage);
+  formData.append("gender", gender || "auto");
 
   const res = await fetch(`${API_BASE}/upload`, {
     method: "POST",

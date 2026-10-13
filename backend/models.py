@@ -32,6 +32,9 @@ class Job(Base):
     video_path = Column(String, nullable=True)
     output_path = Column(String, nullable=True)
     error_message = Column(String, nullable=True)
+    detected_gender = Column(String, nullable=True)
+    target_gender = Column(String, nullable=True)
+    acoustic_meta = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     completed_at = Column(DateTime, nullable=True)
 
@@ -39,6 +42,13 @@ class Job(Base):
 def init_db():
     """Create tables if they don't exist. Called at app startup."""
     Base.metadata.create_all(bind=engine)
+    with engine.connect() as conn:
+        for col in ["detected_gender", "target_gender", "acoustic_meta"]:
+            try:
+                conn.execute(text(f"ALTER TABLE jobs ADD COLUMN {col} VARCHAR;"))
+                conn.commit()
+            except Exception:
+                pass
 
 
 def get_db():
@@ -50,13 +60,14 @@ def get_db():
         db.close()
 
 
-def create_job(db, target_lang: str, video_path: str) -> Job:
+def create_job(db, target_lang: str, video_path: str, target_gender: str = "auto") -> Job:
     job = Job(
         id=str(uuid.uuid4()),
         status="queued",
         source_lang="ta",
         target_lang=target_lang,
         video_path=video_path,
+        target_gender=target_gender,
     )
     db.add(job)
     db.commit()
