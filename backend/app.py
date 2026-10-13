@@ -1,12 +1,13 @@
 """
-app.py — Echora FastAPI backend
+app.py — Echora FastAPI backend (v2)
 
 Endpoints:
-#   POST /upload          — accept video + target_language, queue job
-#   GET  /status/{job_id} — poll job status
-#   GET  /download/{job_id} — stream completed output.mp4
-#   GET  /languages        — list of supported target languages
-# Updated dependencies: torchvision 0.21.0, chatterbox-tts, edge-tts & ffmpeg-python ready
+  POST /upload            — accept video + target_language, queue job
+  GET  /status/{job_id}  — poll job status (with pipeline-stage reporting)
+  GET  /download/{job_id} — stream completed output.mp4
+  GET  /languages         — list of supported target languages
+  GET  /model-status      — model readiness info
+  GET  /health            — liveness probe
 """
 import asyncio
 import logging
@@ -15,8 +16,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-os.environ["OMP_NUM_THREADS"] = "4"
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("OMP_NUM_THREADS", "4")
 import torch
 torch.set_num_threads(4)
 
@@ -28,82 +29,105 @@ from sqlalchemy.orm import Session
 
 from models import Job, create_job, get_db, get_job, init_db, update_job
 
-# ── Configure logging ─────────────────────────────────────────────────────────
+# ── Logging ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("echora")
 
-# ── Directories ───────────────────────────────────────────────────────────────
+# ── Directories ────────────────────────────────────────────────────────────────
 UPLOADS_DIR = os.environ.get("UPLOADS_DIR", "uploads")
 OUTPUTS_DIR = os.environ.get("OUTPUTS_DIR", "outputs")
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 os.makedirs(OUTPUTS_DIR, exist_ok=True)
 
-# ── Supported languages ───────────────────────────────────────────────────────
+# ── Limits ─────────────────────────────────────────────────────────────────────
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "200")) * 1024 * 1024   # 200 MB default
+MAX_VIDEO_DURATION_S = int(os.environ.get("MAX_VIDEO_DURATION_S", "300"))        # 5 min default
+
+# ── Supported languages (must match model_router.LANGUAGE_ROUTES) ──────────────
 SUPPORTED_LANGUAGES = [
-    {"code": "en", "name": "English"},
-    {"code": "ta", "name": "Tamil"},
-    {"code": "hi", "name": "Hindi"},
-    {"code": "te", "name": "Telugu"},
-    {"code": "kn", "name": "Kannada"},
-    {"code": "ml", "name": "Malayalam"},
+    {"code": "en", "name": "English",    "cloning": True,  "model": "Chatterbox"},
+    {"code": "ta", "name": "Tamil",      "cloning": True,  "model": "IndicF5"},
+    {"code": "hi", "name": "Hindi",      "cloning": True,  "model": "IndicF5"},
+    {"code": "te", "name": "Telugu",     "cloning": True,  "model": "IndicF5"},
+    {"code": "kn", "name": "Kannada",    "cloning": True,  "model": "IndicF5"},
+    {"code": "ml", "name": "Malayalam",  "cloning": True,  "model": "IndicF5"},
+    {"code": "mr", "name": "Marathi",    "cloning": True,  "model": "IndicF5"},
 ]
 SUPPORTED_LANG_CODES = {lang["code"] for lang in SUPPORTED_LANGUAGES}
 
-# ── FastAPI app ───────────────────────────────────────────────────────────────
+# ── FastAPI app ────────────────────────────────────────────────────────────────
 app = FastAPI(
     title="Echora API",
     description="Dub short videos into other languages using AI voice cloning.",
-    version="1.0.0",
+    version="2.0.0",
 )
 
-# CORS — permissive for v1 (tighten to Vercel domain in production if desired)
+# CORS — tighten CORS_ORIGINS env var in production
+_cors_origins_raw = os.environ.get("CORS_ORIGINS", "*")
+_cors_origins = [o.strip() for o in _cors_origins_raw.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
-# ── Startup: init DB + pre-load heavy models ──────────────────────────────────
+# ── Startup ────────────────────────────────────────────────────────────────────
 @app.on_event("startup")
 async def startup():
-    logger.info("=== Echora startup ===")
+    logger.info("=== Echora v2 startup ===")
     init_db()
     logger.info("Database initialised.")
 
-    # Import services here to trigger model loading at startup (not per-request).
-    # This is the single biggest performance factor on free-tier hardware.
-    logger.info("Loading ML models (Whisper + voice-clone)…")
+    logger.info("Loading Whisper model…")
     try:
-        import services.transcribe  # noqa: F401  — loads Whisper on import
-        logger.info("Whisper model ready.")
+        import services.transcribe  # noqa: F401 — loads Whisper at import
+        logger.info("Whisper ready.")
     except Exception as exc:
-        logger.error(f"Failed to load Whisper: {exc}")
+        logger.error("Whisper load failed: %s", exc)
 
+    logger.info("Pre-loading synthesis models…")
     try:
-        import services.voice_clone  # noqa: F401  — loads TTS on import
-        logger.info("Voice-clone model ready.")
+        from services.model_router import _load_chatterbox, _load_indicf5
+        cb = _load_chatterbox()
+        ind = _load_indicf5()
+        logger.info(
+            "Model status — Chatterbox: %s | IndicF5: %s",
+            "ready" if cb.available else f"UNAVAILABLE ({cb.error})",
+            "ready" if ind.available else f"UNAVAILABLE ({ind.error})",
+        )
     except Exception as exc:
-        logger.error(f"Failed to load voice-clone model: {exc}")
+        logger.error("Model pre-load failed: %s", exc)
 
-    logger.info("=== Startup complete — ready to accept requests ===")
+    logger.info("=== Startup complete ===")
 
 
-# ── Routes ────────────────────────────────────────────────────────────────────
-
-@app.get("/languages")
-async def get_languages():
-    """Return the list of supported target languages for the frontend dropdown."""
-    return {"languages": SUPPORTED_LANGUAGES}
-
+# ── Routes ─────────────────────────────────────────────────────────────────────
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    return {"status": "ok", "version": "2.0.0"}
+
+
+@app.get("/languages")
+async def get_languages():
+    """Return the list of supported target languages."""
+    return {"languages": SUPPORTED_LANGUAGES}
+
+
+@app.get("/model-status")
+async def model_status():
+    """Return current model readiness information."""
+    try:
+        from services.model_router import get_model_status
+        return get_model_status()
+    except Exception as exc:
+        return {"error": str(exc)}
 
 
 @app.post("/upload")
@@ -111,62 +135,120 @@ async def upload_video(
     background_tasks: BackgroundTasks,
     video: UploadFile = File(...),
     target_language: str = Form(...),
-    gender: str = Form("auto"),
+    gender: str = Form("auto"),   # kept for API compatibility; not used for voice selection
     db: Session = Depends(get_db),
 ):
     """
-    Accept a video file + target language + optional gender preference,
-    save the file, create a job, and kick off background processing.
+    Accept a video file + target language, save the file, create a job,
+    and kick off background processing.
 
-    Returns: { job_id: str }
+    Returns: { job_id: str, warning: str | null }
     """
     # Validate language
     if target_language not in SUPPORTED_LANG_CODES:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported target_language '{target_language}'. "
-                   f"Supported: {sorted(SUPPORTED_LANG_CODES)}",
+            detail=(
+                f"Unsupported target language '{target_language}'. "
+                f"Supported: {sorted(SUPPORTED_LANG_CODES)}"
+            ),
         )
+
+    # Validate content type (server-side — do not trust client MIME alone)
+    ct = (video.content_type or "").lower()
+    if ct and not (ct.startswith("video/") or ct.startswith("audio/")):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Uploaded file does not appear to be a video (content_type={ct}).",
+        )
+
+    # Save uploaded video (streaming to avoid memory exhaustion)
+    job_id = str(uuid.uuid4())
+    ext = Path(video.filename).suffix.lower() if video.filename and Path(video.filename).suffix else ""
+    if not ext:
+        if "webm" in ct:
+            ext = ".webm"
+        elif "quicktime" in ct or "mov" in ct:
+            ext = ".mov"
+        else:
+            ext = ".mp4"
+
+    video_filename = f"{job_id}_input{ext}"
+    video_path = os.path.join(UPLOADS_DIR, video_filename)
+
+    logger.info("Saving upload → '%s'", video_path)
+    total_bytes = 0
+    async with aiofiles.open(video_path, "wb") as f:
+        while True:
+            chunk = await video.read(1024 * 1024)  # 1 MB chunks
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > MAX_UPLOAD_BYTES:
+                await f.close()
+                os.remove(video_path)
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Upload exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024*1024)} MB.",
+                )
+            await f.write(chunk)
+    logger.info("Upload saved (%d bytes).", total_bytes)
+
+    # Server-side media validation via ffprobe
+    try:
+        import ffmpeg
+        probe = ffmpeg.probe(video_path)
+        duration = float(probe.get("format", {}).get("duration", 0))
+        streams = probe.get("streams", [])
+        has_video = any(s.get("codec_type") == "video" for s in streams)
+        has_audio = any(s.get("codec_type") == "audio" for s in streams)
+
+        if not has_audio:
+            os.remove(video_path)
+            raise HTTPException(
+                status_code=422,
+                detail="Uploaded file has no audio stream. Voice dubbing requires audio.",
+            )
+        if duration > MAX_VIDEO_DURATION_S:
+            os.remove(video_path)
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Video duration ({duration:.0f}s) exceeds the maximum "
+                    f"allowed duration of {MAX_VIDEO_DURATION_S}s."
+                ),
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("ffprobe validation warning: %s", exc)
+        # Continue — don't block if ffprobe fails on an unusual format
 
     norm_gender = (gender or "auto").strip().lower()
     if norm_gender not in ("auto", "male", "female"):
         norm_gender = "auto"
 
-    # Validate file type (basic check on content_type)
-    if video.content_type and not video.content_type.startswith("video/"):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Uploaded file does not appear to be a video (content_type={video.content_type}).",
-        )
-
-    # Save uploaded video
-    job_id = str(uuid.uuid4())
-    ext = Path(video.filename).suffix.lower() if (video.filename and Path(video.filename).suffix) else ""
-    if not ext:
-        if video.content_type and "webm" in video.content_type:
-            ext = ".webm"
-        elif video.content_type and "quicktime" in video.content_type:
-            ext = ".mov"
-        else:
-            ext = ".mp4"
-    video_filename = f"{job_id}_input{ext}"
-    video_path = os.path.join(UPLOADS_DIR, video_filename)
-
-    logger.info(f"Saving uploaded video to '{video_path}' …")
-    async with aiofiles.open(video_path, "wb") as f:
-        while chunk := await video.read(1024 * 1024):  # 1 MB chunks
-            await f.write(chunk)
-    logger.info("Video saved.")
-
     # Create job record
-    job = create_job(db, target_lang=target_language, video_path=video_path, target_gender=norm_gender)
+    job = create_job(
+        db,
+        target_lang=target_language,
+        video_path=video_path,
+        target_gender=norm_gender,
+    )
     job_id = job.id
-    logger.info(f"Job created: {job_id} (target_lang={target_language}, gender_pref={norm_gender})")
+    logger.info("Job created: %s (target_lang=%s)", job_id, target_language)
 
-    # Kick off pipeline in background
+    # Kick off pipeline
     background_tasks.add_task(run_pipeline, job_id, video_path, target_language, norm_gender)
 
-    return {"job_id": job_id}
+    warning = None
+    if norm_gender in ("male", "female"):
+        warning = (
+            "The gender preference you selected is noted, but voice identity is now determined "
+            "directly from the original speaker's audio — not from a gender-matched preset voice."
+        )
+
+    return {"job_id": job_id, "warning": warning}
 
 
 @app.get("/status/{job_id}")
@@ -186,10 +268,9 @@ async def get_status(job_id: str, db: Session = Depends(get_db)):
 
     return {
         "job_id": job.id,
-        "status": job.status,
+        "status": job.status,           # queued | processing | complete | error
+        "stage": getattr(job, "stage", None),
         "error_message": job.error_message,
-        "detected_gender": getattr(job, "detected_gender", None),
-        "target_gender": getattr(job, "target_gender", None),
         "acoustic_meta": acoustic_meta_obj,
         "created_at": job.created_at.isoformat() if job.created_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
@@ -212,7 +293,7 @@ async def download_video(job_id: str, db: Session = Depends(get_db)):
     if not job.output_path or not os.path.exists(job.output_path):
         raise HTTPException(
             status_code=500,
-            detail="Output file is missing — this is a server-side error.",
+            detail="Output file is missing — server-side error. Please try submitting again.",
         )
 
     return FileResponse(
@@ -222,61 +303,71 @@ async def download_video(job_id: str, db: Session = Depends(get_db)):
     )
 
 
-# ── Background pipeline ───────────────────────────────────────────────────────
+# ── Background pipeline ────────────────────────────────────────────────────────
+
+def _set_stage(db, job_id: str, stage: str):
+    """Update the pipeline stage label in the DB (best-effort)."""
+    try:
+        update_job(db, job_id, stage=stage)
+    except Exception:
+        pass
+
 
 def run_pipeline(job_id: str, video_path: str, target_lang: str, gender: str = "auto"):
     """
     Full dubbing pipeline — runs in a background thread via FastAPI BackgroundTasks.
+
     Steps:
-      1. Extract audio (ffmpeg)
-      2. Transcribe & extract phrase boundaries (Whisper)
-      3. Translate (LibreTranslate / Google)
-      4. Scientific speaker acoustic profiling & gender classification
-      5. Cross-lingual vocal identity cloning & timbre transfer
-      6. Frame-accurate audio-video onset sync & cadence remuxing (ffmpeg)
-      7. Update job status to 'complete' (or 'error')
+      1. Extract audio (ffmpeg → 16 kHz mono WAV)
+      2. Transcribe (Whisper → text + timestamps)
+      3. Translate (LibreTranslate / Google fallback)
+      4. Voice cloning (Chatterbox or IndicF5 conditioned on reference)
+      5. Remux (ffmpeg — tempo-adjust + onset delay + apad)
     """
-    # Use a fresh DB session — BackgroundTasks runs outside the request lifecycle
     from models import SessionLocal
     db = SessionLocal()
 
-    def _fail(msg: str):
-        logger.error(f"[{job_id}] Pipeline error: {msg}")
-        update_job(db, job_id, status="error", error_message=msg[:2000])
+    def _fail(msg: str, stage: str = ""):
+        logger.error("[%s] Pipeline error @ %s: %s", job_id, stage, msg)
+        update_job(db, job_id, status="error", error_message=msg[:2000], stage=stage)
         db.close()
 
     try:
-        update_job(db, job_id, status="processing")
-        logger.info(f"[{job_id}] Pipeline started (target_lang={target_lang}, gender={gender}).")
+        update_job(db, job_id, status="processing", stage="starting")
+        logger.info("[%s] Pipeline started (target_lang=%s).", job_id, target_lang)
 
         # Step 1 — Extract audio
         from services.video import extract_audio, replace_audio
-        logger.info(f"[{job_id}] Step 1/6: Extracting audio …")
+        _set_stage(db, job_id, "extracting_audio")
+        logger.info("[%s] Step 1/5: Extracting audio…", job_id)
         audio_path = extract_audio(video_path)
 
         # Step 2 — Transcribe
         from services.transcribe import transcribe
-        logger.info(f"[{job_id}] Step 2/6: Transcribing …")
+        _set_stage(db, job_id, "transcribing")
+        logger.info("[%s] Step 2/5: Transcribing…", job_id)
         transcribe_res = transcribe(audio_path, source_lang="auto")
         if len(transcribe_res) == 3:
             original_text, detected_lang, speech_meta = transcribe_res
         else:
             original_text, detected_lang = transcribe_res
             speech_meta = {"speech_start": 0.0, "speech_end": 0.0, "speech_duration": 0.0, "segments": []}
-        logger.info(
-            f"[{job_id}] Detected language: {detected_lang}. Speech starts at {speech_meta.get('speech_start', 0.0):.2f}s. "
-            f"Transcript: {original_text[:100]}…"
-        )
+
+        # Update detected source language in DB
+        update_job(db, job_id, source_lang=detected_lang)
+        logger.info("[%s] Detected language: %s | Transcript: %s…", job_id, detected_lang, original_text[:80])
 
         # Step 3 — Translate
         from services.translate import translate
-        logger.info(f"[{job_id}] Step 3/6: Translating {detected_lang} → {target_lang} …")
+        _set_stage(db, job_id, "translating")
+        logger.info("[%s] Step 3/5: Translating %s → %s…", job_id, detected_lang, target_lang)
         translated_text = translate(original_text, source_lang=detected_lang, target_lang=target_lang)
-        logger.info(f"[{job_id}] Translation: {translated_text[:100]}…")
+        logger.info("[%s] Translation: %s…", job_id, translated_text[:80])
 
-        # Step 4 & 5 — Speaker Voice Clone + Scientific Acoustic Gender Classification + Timbre Transfer
+        # Step 4 — Voice cloning
         from services.voice_clone import clone_and_speak
-        logger.info(f"[{job_id}] Step 4/6 & 5/6: Synthesizing cloned audio via VoxAI Engine (gender_req={gender}) …")
+        _set_stage(db, job_id, "synthesizing")
+        logger.info("[%s] Step 4/5: Synthesizing cloned audio…", job_id)
         dubbed_wav, profile = clone_and_speak(
             reference_audio_path=audio_path,
             text=translated_text,
@@ -285,17 +376,14 @@ def run_pipeline(job_id: str, video_path: str, target_lang: str, gender: str = "
             speech_meta=speech_meta,
         )
 
-        detected_g = profile.get("detected_gender", "male")
-        applied_g = profile.get("applied_gender", detected_g)
-        conf_pct = int(profile.get("confidence", 0.85) * 100)
-        f0_val = profile.get("f0", 125.0)
         logger.info(
-            f"[{job_id}] Cloned audio synthesized: Gender='{applied_g}' "
-            f"(Acoustic F0={f0_val}Hz, Confidence={conf_pct}%)."
+            "[%s] Synthesis complete — backend=%s, is_cloning=%s, model=%s",
+            job_id, profile.get("backend"), profile.get("is_cloning"), profile.get("model_version"),
         )
 
-        # Step 6 — Remux & Precision Voice Sync
-        logger.info(f"[{job_id}] Step 6/6: Remuxing video + dubbed audio with frame-accurate voice sync …")
+        # Step 5 — Remux
+        _set_stage(db, job_id, "assembling_video")
+        logger.info("[%s] Step 5/5: Remuxing video + dubbed audio…", job_id)
         output_path = replace_audio(
             video_path=video_path,
             new_audio_path=dubbed_wav,
@@ -305,27 +393,32 @@ def run_pipeline(job_id: str, video_path: str, target_lang: str, gender: str = "
 
         import json
         acoustic_meta_str = json.dumps({
-            "f0": f0_val,
-            "confidence": profile.get("confidence", 0.85),
-            "formant_dispersion": profile.get("formant_dispersion"),
-            "spectral_centroid": profile.get("spectral_centroid"),
+            "f0": profile.get("f0"),
+            "pitch_range": profile.get("pitch_range"),
+            "voiced_fraction": profile.get("voiced_fraction"),
+            "presentation": profile.get("presentation"),
+            "presentation_confidence": profile.get("presentation_confidence"),
+            "presentation_note": profile.get("presentation_note"),
+            "ref_duration": profile.get("ref_duration"),
+            "backend": profile.get("backend"),
+            "is_cloning": profile.get("is_cloning"),
+            "model_version": profile.get("model_version"),
+            "fallback_used": profile.get("fallback_used"),
+            "fallback_reason": profile.get("fallback_reason"),
             "speech_start": speech_meta.get("speech_start", 0.0),
             "speech_duration": speech_meta.get("speech_duration", 0.0),
-            "voice": profile.get("voice"),
         })
 
-        # Done
         update_job(
             db,
             job_id,
             status="complete",
+            stage="complete",
             output_path=output_path,
-            detected_gender=detected_g,
-            target_gender=applied_g,
             acoustic_meta=acoustic_meta_str,
             completed_at=datetime.utcnow(),
         )
-        logger.info(f"[{job_id}] Pipeline complete → '{output_path}'.")
+        logger.info("[%s] Pipeline complete → '%s'.", job_id, output_path)
 
     except Exception as exc:
         _fail(str(exc))

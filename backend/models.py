@@ -1,6 +1,7 @@
 """
-models.py — SQLite job tracking via SQLAlchemy (no migrations needed for v1).
+models.py — SQLite job tracking via SQLAlchemy.
 Table is created with CREATE TABLE IF NOT EXISTS on app startup.
+ALTER TABLE is used to safely add new columns to existing databases.
 """
 import os
 import uuid
@@ -13,7 +14,7 @@ DATABASE_URL = f"sqlite:///{DB_PATH}"
 
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False},  # needed for SQLite + FastAPI threading
+    connect_args={"check_same_thread": False},
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
@@ -25,30 +26,38 @@ class Base(DeclarativeBase):
 class Job(Base):
     __tablename__ = "jobs"
 
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    status = Column(String, nullable=False, default="queued")   # queued | processing | complete | error
-    source_lang = Column(String, nullable=False, default="ta")
-    target_lang = Column(String, nullable=False)
-    video_path = Column(String, nullable=True)
-    output_path = Column(String, nullable=True)
-    error_message = Column(String, nullable=True)
-    detected_gender = Column(String, nullable=True)
-    target_gender = Column(String, nullable=True)
-    acoustic_meta = Column(String, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    completed_at = Column(DateTime, nullable=True)
+    id              = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    status          = Column(String, nullable=False, default="queued")   # queued|processing|complete|error
+    stage           = Column(String, nullable=True)   # human-readable pipeline stage label
+    source_lang     = Column(String, nullable=True)   # detected by Whisper (not hardcoded)
+    target_lang     = Column(String, nullable=False)
+    video_path      = Column(String, nullable=True)
+    output_path     = Column(String, nullable=True)
+    error_message   = Column(String, nullable=True)
+    detected_gender = Column(String, nullable=True)   # kept for backwards compat
+    target_gender   = Column(String, nullable=True)   # kept for backwards compat
+    acoustic_meta   = Column(String, nullable=True)   # JSON blob
+    created_at      = Column(DateTime, default=datetime.utcnow)
+    completed_at    = Column(DateTime, nullable=True)
 
 
 def init_db():
-    """Create tables if they don't exist. Called at app startup."""
+    """Create tables if they don't exist. Add new columns to existing DBs."""
     Base.metadata.create_all(bind=engine)
     with engine.connect() as conn:
-        for col in ["detected_gender", "target_gender", "acoustic_meta"]:
+        new_columns = [
+            "detected_gender VARCHAR",
+            "target_gender VARCHAR",
+            "acoustic_meta VARCHAR",
+            "stage VARCHAR",
+        ]
+        for col_def in new_columns:
+            col_name = col_def.split()[0]
             try:
-                conn.execute(text(f"ALTER TABLE jobs ADD COLUMN {col} VARCHAR;"))
+                conn.execute(text(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_def.split(None, 1)[1]};"))
                 conn.commit()
             except Exception:
-                pass
+                pass  # Column already exists
 
 
 def get_db():
@@ -64,7 +73,8 @@ def create_job(db, target_lang: str, video_path: str, target_gender: str = "auto
     job = Job(
         id=str(uuid.uuid4()),
         status="queued",
-        source_lang="ta",
+        stage="queued",
+        source_lang=None,   # will be set by Whisper during processing
         target_lang=target_lang,
         video_path=video_path,
         target_gender=target_gender,

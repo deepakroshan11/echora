@@ -1,18 +1,42 @@
-fastapi>=0.104.1
-starlette>=0.27.0
+# Echora backend dependencies
+# Python 3.10 – 3.11 recommended (tested on 3.10.x)
+# PyTorch: CPU-only build assumed for free-tier deployment.
+# GPU builds: replace torch/torchaudio with the cuda-enabled wheels from pytorch.org.
+
+# ── Web framework ──────────────────────────────────────────────────────────────
+fastapi>=0.104.1,<0.116.0
+starlette>=0.27.0,<0.47.0
 uvicorn[standard]==0.24.0
 python-multipart>=0.0.6
-python-dotenv==1.0.0
-openai-whisper
-ffmpeg-python>=0.2.0
-pydantic>=2.5.0
 aiofiles>=23.2.1
+pydantic>=2.5.0,<3.0.0
+
+# ── Database ───────────────────────────────────────────────────────────────────
+sqlalchemy>=2.0.23,<3.0.0
+
+# ── Utilities ──────────────────────────────────────────────────────────────────
+python-dotenv==1.0.0
 requests>=2.31.0
-sqlalchemy>=2.0.23
-TTS>=0.22.0
-edge-tts>=7.0.0
-chatterbox-tts>=0.1.7
+
+# ── Audio / video ──────────────────────────────────────────────────────────────
+ffmpeg-python>=0.2.0
 soundfile>=0.12.1
-scipy>=1.11.0
+scipy>=1.11.0,<2.0.0
 torchaudio>=2.2.0
 
+# ── Transcription ──────────────────────────────────────────────────────────────
+openai-whisper>=20240930
+
+# ── Voice cloning — English ────────────────────────────────────────────────────
+chatterbox-tts>=0.1.7
+
+# ── Voice cloning — Indian languages (IndicF5) ────────────────────────────────
+# IndicF5 uses the HuggingFace transformers text-to-speech pipeline.
+# Model card: https://huggingface.co/ai4bharat/IndicF5
+transformers>=4.40.0,<5.0.0
+
+# ── Audio analysis (speaker profiling) ────────────────────────────────────────
+librosa>=0.10.0,<0.12.0
+
+# ── edge-tts kept for potential UI preview only — NOT used in synthesis path ──
+edge-tts>=7.0.0

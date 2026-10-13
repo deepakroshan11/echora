@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { fetchLanguages, uploadVideo, getJobStatus, getDownloadUrl } from "./api";
+import { fetchLanguages, fetchModelStatus, uploadVideo, getJobStatus, getDownloadUrl } from "./api";
 import CameraRecorder from "./components/CameraRecorder";
 import {
   Video,
@@ -24,30 +24,19 @@ import {
   Users,
 } from "lucide-react";
 
-// Pipeline steps with acoustic profiling stage
+// Pipeline steps — keyed to actual backend stage labels
 const PIPELINE_STEPS = [
-  { id: "extract",    icon: Film,   label: "Audio Track Separation",          detail: "Demuxing vocal track from source video" },
-  { id: "transcribe", icon: Mic,    label: "Speech Recognition (Whisper)",    detail: "Generating synchronized transcript" },
-  { id: "translate",  icon: Globe,  label: "Neural Translation Engine",       detail: "Adapting idioms & conversational grammar" },
-  { id: "profile",    icon: Cpu,    label: "Acoustic Pitch & Gender Tracking", detail: "Scientific pYIN fundamental frequency & timbre profiling" },
-  { id: "clone",      icon: Wand2,  label: "Voice Cloning & Synthesis",       detail: "Synthesizing target audio with matched gender & timbre" },
-  { id: "remux",      icon: Video,  label: "Final Audio/Video Remuxing",      detail: "Rebuilding container with synced speech" },
+  { id: "extracting_audio",   icon: Film,   label: "Audio Track Separation",         detail: "Demuxing vocal track from source video" },
+  { id: "transcribing",       icon: Mic,    label: "Speech Recognition (Whisper)",   detail: "Generating synchronized transcript" },
+  { id: "translating",        icon: Globe,  label: "Neural Translation Engine",      detail: "Adapting idioms & conversational grammar" },
+  { id: "synthesizing",       icon: Wand2,  label: "Voice Cloning & Synthesis",      detail: "Synthesizing target audio conditioned on original speaker" },
+  { id: "assembling_video",   icon: Video,  label: "Final Audio/Video Remuxing",     detail: "Rebuilding container with synced speech" },
 ];
 
-function usePipelineAnimation(active) {
-  const [step, setStep] = useState(0);
-  useEffect(() => {
-    if (!active) {
-      setStep(0);
-      return;
-    }
-    const interval = setInterval(() => {
-      setStep((s) => (s < PIPELINE_STEPS.length - 1 ? s + 1 : s));
-    }, 14000);
-    return () => clearInterval(interval);
-  }, [active]);
-  return step;
-}
+// Map backend stage string to step index
+const STAGE_TO_STEP = Object.fromEntries(
+  PIPELINE_STEPS.map((s, i) => [s.id, i])
+);
 
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -74,14 +63,16 @@ export default function App() {
   const [jobDetails, setJobDetails] = useState(null);
   const [jobStatus, setJobStatus] = useState("idle"); // idle | uploading | processing | complete | error
   const [errorMsg, setErrorMsg] = useState(null);
+  const [uploadWarning, setUploadWarning] = useState(null);
   const [slowWarning, setSlowWarning] = useState(false);
+  const [activeStep, setActiveStep] = useState(0);
+  const [modelStatus, setModelStatus] = useState(null);
 
   const fileInputRef = useRef(null);
   const pollIntervalRef = useRef(null);
   const slowTimerRef = useRef(null);
-  const activeStep = usePipelineAnimation(jobStatus === "processing");
 
-  // Fetch languages on mount
+  // Fetch languages and model status on mount
   useEffect(() => {
     fetchLanguages()
       .then((langs) => {
@@ -91,16 +82,21 @@ export default function App() {
       .catch((err) => {
         setLangsError(err.message);
         const fallback = [
-          { code: "en", name: "English" },
-          { code: "ta", name: "Tamil" },
-          { code: "hi", name: "Hindi" },
-          { code: "te", name: "Telugu" },
-          { code: "kn", name: "Kannada" },
-          { code: "ml", name: "Malayalam" },
+          { code: "en",  name: "English",   cloning: true,  model: "Chatterbox" },
+          { code: "ta",  name: "Tamil",     cloning: true,  model: "IndicF5" },
+          { code: "hi",  name: "Hindi",     cloning: true,  model: "IndicF5" },
+          { code: "te",  name: "Telugu",    cloning: true,  model: "IndicF5" },
+          { code: "kn",  name: "Kannada",   cloning: true,  model: "IndicF5" },
+          { code: "ml",  name: "Malayalam", cloning: true,  model: "IndicF5" },
+          { code: "mr",  name: "Marathi",   cloning: true,  model: "IndicF5" },
         ];
         setLanguages(fallback);
         setTargetLang("en");
       });
+
+    fetchModelStatus()
+      .then(setModelStatus)
+      .catch(() => setModelStatus(null));
   }, []);
 
   // Manage preview URL cleanup
@@ -158,18 +154,23 @@ export default function App() {
   };
   const handleDragLeave = () => setDragOver(false);
 
-  // Poll job status
+  // Poll job status — uses real stage from backend
   const startPolling = useCallback((id) => {
-    slowTimerRef.current = setTimeout(() => setSlowWarning(true), 15000);
+    slowTimerRef.current = setTimeout(() => setSlowWarning(true), 20000);
 
     pollIntervalRef.current = setInterval(async () => {
       try {
         const data = await getJobStatus(id);
+        // Advance step indicator based on actual backend stage
+        if (data.stage && STAGE_TO_STEP[data.stage] !== undefined) {
+          setActiveStep(STAGE_TO_STEP[data.stage]);
+        }
         if (data.status === "complete") {
           clearInterval(pollIntervalRef.current);
           clearTimeout(slowTimerRef.current);
           setJobDetails(data);
           setJobStatus("complete");
+          setActiveStep(PIPELINE_STEPS.length - 1);
           setSlowWarning(false);
         } else if (data.status === "error") {
           clearInterval(pollIntervalRef.current);
@@ -184,16 +185,20 @@ export default function App() {
     }, 2500);
   }, []);
 
-  // Direct submit with full granted execution
+  // Submit
   const handleSubmit = useCallback(async () => {
     if (!videoFile || !targetLang) return;
 
     setJobStatus("uploading");
     setErrorMsg(null);
+    setUploadWarning(null);
     setSlowWarning(false);
+    setActiveStep(0);
 
     try {
-      const id = await uploadVideo(videoFile, targetLang, genderPref);
+      const result = await uploadVideo(videoFile, targetLang, genderPref);
+      const id = result.job_id || result; // handle both old and new response shapes
+      if (result.warning) setUploadWarning(result.warning);
       setJobId(id);
       setJobStatus("processing");
       startPolling(id);
@@ -213,7 +218,9 @@ export default function App() {
     setJobDetails(null);
     setJobStatus("idle");
     setErrorMsg(null);
+    setUploadWarning(null);
     setSlowWarning(false);
+    setActiveStep(0);
     if (fileInputRef.current) fileInputRef.current.value = "";
   }, []);
 
@@ -622,48 +629,62 @@ export default function App() {
               Your video has been rendered with the cloned vocal signature and synchronized audio.
             </p>
 
-            {jobDetails?.target_gender && (
+            {jobDetails?.acoustic_meta && (
               <div className="acoustic-verification-panel">
                 <div className="acoustic-panel-header">
                   <div className="acoustic-panel-badge">
                     <CheckCircle2 size={16} strokeWidth={2.4} />
                     <span>
-                      Vocal Timbre Cloned:{" "}
-                      <strong>
-                        {jobDetails.target_gender === "male" ? "Male Voice Signature" : "Female Voice Signature"}
-                      </strong>
-                      {jobDetails.detected_gender && jobDetails.detected_gender !== jobDetails.target_gender
-                        ? ` (Detected: ${jobDetails.detected_gender})`
-                        : " (Acoustic Verified)"}
+                      {jobDetails.acoustic_meta.is_cloning
+                        ? <>Original-speaker conditioned dubbing via <strong>{jobDetails.acoustic_meta.model_version || jobDetails.acoustic_meta.backend}</strong></>
+                        : <span style={{color:"#b45309"}}>⚠ Fallback: {jobDetails.acoustic_meta.fallback_reason || "Non-identity synthesis"}</span>
+                      }
                     </span>
                   </div>
-                  {jobDetails.acoustic_meta?.confidence && (
-                    <span className="acoustic-confidence-pill">
-                      {Math.round(jobDetails.acoustic_meta.confidence * 100)}% Match
-                    </span>
-                  )}
                 </div>
+
+                {jobDetails.acoustic_meta.fallback_used && (
+                  <div style={{padding:"0.5rem 0.75rem",background:"#fef3c7",borderRadius:"6px",fontSize:"0.78rem",color:"#92400e",margin:"0.5rem 0"}}>
+                    ⚠ <strong>Fallback active:</strong> {jobDetails.acoustic_meta.fallback_reason}
+                  </div>
+                )}
 
                 <div className="acoustic-metrics-grid">
                   <div className="acoustic-metric-item">
-                    <span className="metric-label">Analyzed F0 Pitch</span>
+                    <span className="metric-label">Speaker F0 (Pitch)</span>
                     <span className="metric-value">
-                      {jobDetails.acoustic_meta?.f0 ? `${jobDetails.acoustic_meta.f0} Hz` : "Optimal"}
+                      {jobDetails.acoustic_meta?.f0 ? `${jobDetails.acoustic_meta.f0} Hz` : "—"}
+                    </span>
+                  </div>
+                  <div className="acoustic-metric-item">
+                    <span className="metric-label">Voice Presentation</span>
+                    <span className="metric-value" title={jobDetails.acoustic_meta?.presentation_note}>
+                      {jobDetails.acoustic_meta?.presentation || "—"}
+                      {jobDetails.acoustic_meta?.presentation_confidence
+                        ? ` (${Math.round(jobDetails.acoustic_meta.presentation_confidence * 100)}% est.)`
+                        : ""}
+                      {" ⓘ"}
                     </span>
                   </div>
                   <div className="acoustic-metric-item">
                     <span className="metric-label">Speech Onset Sync</span>
                     <span className="metric-value">
                       {jobDetails.acoustic_meta?.speech_start !== undefined
-                        ? `+${jobDetails.acoustic_meta.speech_start}s Aligned`
-                        : "0.0s Synced"}
+                        ? `+${jobDetails.acoustic_meta.speech_start}s aligned`
+                        : "synced"}
                     </span>
                   </div>
                   <div className="acoustic-metric-item">
-                    <span className="metric-label">Vocal Tract Timbre</span>
-                    <span className="metric-value">LTAS Morphed</span>
+                    <span className="metric-label">Synthesis Model</span>
+                    <span className="metric-value">{jobDetails.acoustic_meta?.backend || "—"}</span>
                   </div>
                 </div>
+
+                {jobDetails.acoustic_meta?.presentation_note && (
+                  <p style={{fontSize:"0.72rem",color:"#64748b",margin:"0.5rem 0 0",fontStyle:"italic"}}>
+                    {jobDetails.acoustic_meta.presentation_note}
+                  </p>
+                )}
               </div>
             )}
 
@@ -736,11 +757,11 @@ export default function App() {
       {/* ── Architectural Features Strip ── */}
       <div className="features-strip" aria-label="System architecture">
         {[
-          { label: "Whisper Neural ASR", icon: Mic },
-          { label: "Automated Translation", icon: Globe },
-          { label: "XTTS v2 / Fish Speech", icon: Wand2 },
-          { label: "Zero API Fees", icon: ShieldCheck },
-          { label: "Hardware Accelerated FFmpeg", icon: Film },
+          { label: "Whisper Neural ASR",      icon: Mic },
+          { label: "Automated Translation",   icon: Globe },
+          { label: "Chatterbox (English)",     icon: Wand2 },
+          { label: "IndicF5 (Indian Lang.)",  icon: Cpu },
+          { label: "FFmpeg AV Assembly",       icon: Film },
         ].map(({ label, icon: Icon }) => (
           <div className="feature-pill-badge" key={label}>
             <Icon size={14} className="feature-pill-icon" strokeWidth={2} />

@@ -1,18 +1,18 @@
-# docker-compose.yml — Echora local dev orchestration
+# docker-compose.yml — Echora local dev orchestration (v2)
 # Runs LibreTranslate + the FastAPI backend together.
-# Frontend runs separately with: cd frontend && npm run dev
+# Frontend: cd frontend && npm run dev
 
 version: "3.9"
 
 services:
-  # ── LibreTranslate (translation service) ──────────────────────────────────
+  # ── LibreTranslate ──────────────────────────────────────────────────────────
   libretranslate:
     image: libretranslate/libretranslate:latest
     container_name: echora_libretranslate
     ports:
       - "5000:5000"
     environment:
-      - LT_LOAD_ONLY=en,hi,te,kn,ml,ta   # only download the language packs we need
+      - LT_LOAD_ONLY=en,hi,te,kn,ml,ta,mr
       - LT_DISABLE_WEB_UI=false
     restart: unless-stopped
     healthcheck:
@@ -20,25 +20,33 @@ services:
       interval: 30s
       timeout: 10s
       retries: 5
-      start_period: 60s   # LibreTranslate takes time to download language packs
+      start_period: 90s
 
-  # ── Echora FastAPI backend ──────────────────────────────────────────────
+  # ── Echora FastAPI backend ──────────────────────────────────────────────────
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
     container_name: echora_backend
     ports:
-      - "8000:7860"   # map container port 7860 → host port 8000 for local dev
+      - "8000:7860"
     environment:
       - TRANSLATE_URL=http://libretranslate:5000/translate
       - WHISPER_MODEL=base
       - UPLOADS_DIR=/app/uploads
       - OUTPUTS_DIR=/app/outputs
+      - MAX_UPLOAD_MB=200
+      - MAX_VIDEO_DURATION_S=300
+      - CORS_ORIGINS=http://localhost:5173,http://localhost:3000
+      # Uncomment to allow Chatterbox as an explicitly labelled fallback for Indian langs:
+      # - ECHORA_INDIC_FALLBACK=chatterbox
+      # Uncomment to re-enable legacy DSP mastering chain (for A/B testing only):
+      # - ECHORA_MASTERING=1
     volumes:
       - ./backend/uploads:/app/uploads
       - ./backend/outputs:/app/outputs
-      - whisper_cache:/root/.cache/whisper   # cache Whisper model between rebuilds
+      - whisper_cache:/root/.cache/whisper
+      - hf_model_cache:/root/.cache/huggingface   # caches Chatterbox + IndicF5 between restarts
     depends_on:
       libretranslate:
         condition: service_healthy
@@ -46,3 +54,4 @@ services:
 
 volumes:
   whisper_cache:
+  hf_model_cache:

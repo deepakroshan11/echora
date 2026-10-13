@@ -1,5 +1,5 @@
 /**
- * api.js — Echora API client
+ * api.js — Echora API client (v2)
  *
  * Set VITE_API_URL in .env.local for local dev:
  *   VITE_API_URL=http://localhost:8000
@@ -11,8 +11,9 @@
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 /**
- * Fetch the list of supported target languages from the backend.
- * @returns {Promise<Array<{code: string, name: string}>>}
+ * Fetch the list of supported target languages.
+ * Each language now includes: { code, name, cloning, model }
+ * @returns {Promise<Array<{code: string, name: string, cloning: boolean, model: string}>>}
  */
 export async function fetchLanguages() {
   const res = await fetch(`${API_BASE}/languages`);
@@ -22,11 +23,21 @@ export async function fetchLanguages() {
 }
 
 /**
+ * Fetch model readiness status.
+ * @returns {Promise<object>}
+ */
+export async function fetchModelStatus() {
+  const res = await fetch(`${API_BASE}/model-status`);
+  if (!res.ok) throw new Error(`Failed to fetch model status: ${res.status}`);
+  return res.json();
+}
+
+/**
  * Upload a video file and start the dubbing job.
  * @param {File} videoFile
- * @param {string} targetLanguage  — BCP-47 code (e.g. "en", "hi")
- * @param {string} gender          — 'auto' | 'male' | 'female'
- * @returns {Promise<string>} job_id
+ * @param {string} targetLanguage  — BCP-47 code (e.g. "en", "ta")
+ * @param {string} gender          — 'auto' | 'male' | 'female' (deprecated hint; not used for voice selection)
+ * @returns {Promise<{job_id: string, warning: string|null}>}
  */
 export async function uploadVideo(videoFile, targetLanguage, gender = "auto") {
   const formData = new FormData();
@@ -44,14 +55,21 @@ export async function uploadVideo(videoFile, targetLanguage, gender = "auto") {
     throw new Error(err.detail || `Upload failed: ${res.status}`);
   }
 
-  const data = await res.json();
-  return data.job_id;
+  return res.json(); // { job_id, warning }
 }
 
 /**
  * Poll job status.
  * @param {string} jobId
- * @returns {Promise<{job_id: string, status: string, error_message: string|null}>}
+ * @returns {Promise<{
+ *   job_id: string,
+ *   status: string,
+ *   stage: string|null,
+ *   error_message: string|null,
+ *   acoustic_meta: object|null,
+ *   created_at: string|null,
+ *   completed_at: string|null,
+ * }>}
  */
 export async function getJobStatus(jobId) {
   const res = await fetch(`${API_BASE}/status/${jobId}`);
@@ -64,7 +82,6 @@ export async function getJobStatus(jobId) {
 
 /**
  * Return the download URL for a completed job.
- * (Used as an <a href> — no JS download needed.)
  * @param {string} jobId
  * @returns {string}
  */
