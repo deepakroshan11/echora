@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchLanguages, getDownloadUrl, getJobStatus, submitScript, uploadVideo } from "./api";
 import CameraRecorder from "./components/CameraRecorder";
 import ScriptEditor, { SpeakerTag, fmtTime } from "./components/ScriptEditor";
-import { Greeting, Logo, Splash } from "./components/Brand";
+import { Greeting, Logo } from "./components/Brand";
+import Splash from "./components/Splash";
 import StageArt from "./components/StageArt";
 import LanguageQuiz from "./components/LanguageQuiz";
 
