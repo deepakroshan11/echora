@@ -39,6 +39,7 @@ class Job(Base):
     acoustic_meta   = Column(String, nullable=True)   # JSON blob
     transcript      = Column(String, nullable=True)   # what the speaker said (Whisper)
     translated_text = Column(String, nullable=True)   # what the dub says
+    work_state      = Column(String, nullable=True)   # JSON: script + file paths while a job waits for review
     created_at      = Column(DateTime, default=datetime.utcnow)
     completed_at    = Column(DateTime, nullable=True)
 
@@ -54,6 +55,7 @@ def init_db():
             "stage VARCHAR",
             "transcript VARCHAR",
             "translated_text VARCHAR",
+            "work_state VARCHAR",
         ]
         for col_def in new_columns:
             col_name = col_def.split()[0]

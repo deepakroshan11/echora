@@ -509,6 +509,48 @@ class TestAPIEndpoints:
         assert resp.status_code == 400
         assert "source language" in resp.json()["detail"]
 
+    @staticmethod
+    def _review_state():
+        return {"target_lang": "en", "script": [
+            {"id": 0, "speaker": 0, "start": 0.0, "end": 2.0, "text": "a", "translation": "Hello", "words": []},
+            {"id": 1, "speaker": 1, "start": 2.5, "end": 4.0, "text": "b", "translation": "Hi", "words": []},
+        ]}
+
+    def test_submit_script_resumes_dubbing(self, client):
+        from types import SimpleNamespace
+        job = SimpleNamespace(status="review", work_state=json.dumps(self._review_state()))
+        with patch("app.get_job", return_value=job), patch("app.update_job") as upd, \
+                patch("app.resume_pipeline") as resume:
+            resp = client.post("/jobs/job-1/script",
+                               json={"lines": [{"id": 0, "translation": " Hello friend "}, {"id": 1, "translation": "Hey", "speaker": 1}]})
+        assert resp.status_code == 200 and resp.json()["status"] == "queued"
+        saved = json.loads(upd.call_args.kwargs["work_state"])
+        assert [ln["translation"] for ln in saved["script"]] == ["Hello friend", "Hey"]
+        assert saved["script"][1]["speaker"] == 0 and saved["edited"] is True     # moved to speaker 1 (UI numbering)
+        resume.assert_called_once_with("job-1")
+
+    def test_submit_script_rejects_bad_edits(self, client):
+        from types import SimpleNamespace
+        for body, code in [
+            ({"lines": [{"id": 9, "translation": "x"}]}, 400),                  # unknown line
+            ({"lines": [{"id": 0, "translation": "x", "speaker": 5}]}, 400),   # no such speaker
+            ({"lines": [{"id": 0, "translation": ""}, {"id": 1, "translation": " "}]}, 400),   # nothing to dub
+        ]:
+            job = SimpleNamespace(status="review", work_state=json.dumps(self._review_state()))
+            with patch("app.get_job", return_value=job), patch("app.update_job"), patch("app.resume_pipeline"):
+                assert client.post("/jobs/j/script", json=body).status_code == code
+        done = SimpleNamespace(status="complete", work_state=None)
+        with patch("app.get_job", return_value=done):
+            assert client.post("/jobs/j/script", json={"lines": []}).status_code == 409
+
+    def test_review_meta_has_word_budgets(self):
+        from app import _review_meta
+        state = self._review_state()
+        state.update(diar_note=None, asr_name="asr", translation={"provider": "gemini/x"})
+        meta = _review_meta(state)
+        assert meta["review"] is True and meta["num_speakers"] == 2 and meta["speaker_ids"] == [1, 2]
+        assert meta["script"][0]["max_words"] == 5 and meta["script"][1]["speaker"] == 2
+
     def test_upload_invalid_num_speakers(self, client):
         resp = client.post(
             "/upload",

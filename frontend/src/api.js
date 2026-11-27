@@ -45,15 +45,19 @@ export async function fetchModelStatus() {
  * @param {string} sourceLanguage  — spoken language code, or "auto" to let Whisper detect it
  * @param {boolean} lipSync        — re-render the speakers' mouths (Wav2Lip, slower)
  * @param {string} numSpeakers     — "auto" or "1".."4": how many people talk in the video
+ * @param {boolean} reviewScript   — pause after translation so the script can be edited
  * @returns {Promise<{job_id: string, warning: string|null}>}
  */
-export async function uploadVideo(videoFile, targetLanguage, sourceLanguage = "auto", lipSync = false, numSpeakers = "auto") {
+export async function uploadVideo(
+  videoFile, targetLanguage, sourceLanguage = "auto", lipSync = false, numSpeakers = "auto", reviewScript = false,
+) {
   const formData = new FormData();
   formData.append("video", videoFile);
   formData.append("target_language", targetLanguage);
   formData.append("source_language", sourceLanguage || "auto");
   formData.append("lip_sync", lipSync ? "true" : "false");
   formData.append("num_speakers", numSpeakers || "auto");
+  formData.append("review_script", reviewScript ? "true" : "false");
 
   const res = await fetch(`${API_BASE}/upload`, {
     method: "POST",
@@ -86,6 +90,24 @@ export async function getJobStatus(jobId) {
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || `Status check failed: ${res.status}`);
+  }
+  return res.json();
+}
+
+/**
+ * Send the reviewed script (edited translations / speakers) and continue dubbing.
+ * @param {string} jobId
+ * @param {Array<{id: number, translation: string, speaker: number}>} lines
+ */
+export async function submitScript(jobId, lines) {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/script`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ lines }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Could not submit the script: ${res.status}`);
   }
   return res.json();
 }

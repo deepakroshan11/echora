@@ -182,7 +182,11 @@ def _load_chatterbox() -> ModelState:
             _chatterbox_state.error = str(exc)
             logger.error("Chatterbox init failed: %s", exc)
         finally:
-            _chatterbox_state.initialized = True
+            # A failed load (e.g. out of memory) is retried by the next job instead of
+            # being remembered until the server restarts.
+            _chatterbox_state.initialized = _chatterbox_state.available
+            if not _chatterbox_state.available:
+                gc.collect()
     return _chatterbox_state
 
 
@@ -288,7 +292,11 @@ def _load_indicf5() -> ModelState:
             _indicf5_state.error = str(exc)
             logger.error("IndicF5 init failed: %s", exc)
         finally:
-            _indicf5_state.initialized = True
+            # A failed load (e.g. out of memory) is retried by the next job instead of
+            # being remembered until the server restarts.
+            _indicf5_state.initialized = _indicf5_state.available
+            if not _indicf5_state.available:
+                gc.collect()
     return _indicf5_state
 
 

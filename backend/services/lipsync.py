@@ -461,10 +461,43 @@ def _choose_target(frames: list[list[dict]], mode: str) -> tuple[list, dict]:
 def _mouth_mask(h: int, w: int) -> np.ndarray:
     import cv2
 
+    # A soft oval around the mouth only. Wav2Lip redraws the lower face at
+    # 96x96, so anything outside the lips (cheeks, jaw, stubble) comes back
+    # blurred — keep the original pixels there.
     m = np.zeros((h, w), np.float32)
-    m[int(h * 0.52): int(h * 0.97), int(w * 0.12): int(w * 0.88)] = 1.0
-    m = cv2.GaussianBlur(m, (0, 0), sigmaX=max(1.0, w * 0.05), sigmaY=max(1.0, h * 0.05))
+    cv2.ellipse(m, (int(w * 0.5), int(h * 0.72)), (max(1, int(w * 0.27)), max(1, int(h * 0.15))), 0, 0, 360, 1.0, -1)
+    m = cv2.GaussianBlur(m, (0, 0), sigmaX=max(1.0, w * 0.06), sigmaY=max(1.0, h * 0.05))
     return m[..., None]
+
+
+def _blend_mouth(region: np.ndarray, pred: np.ndarray) -> np.ndarray:
+    """
+    Paste the regenerated mouth into the original face crop:
+    colour-matched to the surrounding skin (no tinted patch), sharpened
+    (the 96x96 output is soft after upscaling), feathered oval mask.
+    """
+    import cv2
+
+    h, w = region.shape[:2]
+    p = cv2.resize(pred, (w, h), interpolation=cv2.INTER_LANCZOS4)
+    p = np.clip(p, 0, 255)
+    mask = _mouth_mask(h, w)
+    orig = region.astype(np.float32)
+    # match mean / contrast per channel (LAB) inside the mouth area
+    wgt = mask[..., 0] > 0.3
+    if wgt.sum() > 20:
+        o_lab = cv2.cvtColor(orig.astype(np.uint8), cv2.COLOR_BGR2LAB).astype(np.float32)
+        p_lab = cv2.cvtColor(p.astype(np.uint8), cv2.COLOR_BGR2LAB).astype(np.float32)
+        for c in range(3):
+            om, os_ = o_lab[..., c][wgt].mean(), o_lab[..., c][wgt].std() + 1e-3
+            pm, ps = p_lab[..., c][wgt].mean(), p_lab[..., c][wgt].std() + 1e-3
+            scale = float(np.clip(os_ / ps, 0.7, 1.4))
+            p_lab[..., c] = (p_lab[..., c] - pm) * scale + om
+        p = cv2.cvtColor(np.clip(p_lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR).astype(np.float32)
+    # unsharp mask to restore some crispness lost in upscaling
+    blur = cv2.GaussianBlur(p, (0, 0), sigmaX=max(0.8, w / 160))
+    p = np.clip(p * 1.6 - blur * 0.6, 0, 255)
+    return np.clip(orig * (1 - mask) + p * mask, 0, 255).astype(np.uint8)
 
 
 # ======================================================================
@@ -563,11 +596,7 @@ def lip_sync(video_path: str, output_path: str, speakers: list[dict]) -> dict:
             mel_t = torch.from_numpy(np.stack([m for _, _, m in part]))[:, None]
             pred = model(mel_t, img_t).permute(0, 2, 3, 1).numpy() * 255.0
             for (fr, (x1, y1, x2, y2), _), p in zip(part, pred):
-                h, w = y2 - y1, x2 - x1
-                p = cv2.resize(p, (w, h), interpolation=cv2.INTER_CUBIC)
-                mask = _mouth_mask(h, w)
-                region = fr[y1:y2, x1:x2].astype(np.float32)
-                fr[y1:y2, x1:x2] = np.clip(region * (1 - mask) + p * mask, 0, 255).astype(np.uint8)
+                fr[y1:y2, x1:x2] = _blend_mouth(fr[y1:y2, x1:x2], p)
         for fr, _ in pending:
             enc.stdin.write(fr.tobytes())
         pending.clear()
