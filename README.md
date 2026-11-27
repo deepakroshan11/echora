@@ -7,6 +7,9 @@ free/open models.
 
 Built for Indian languages: **Tamil · Hindi · Telugu · Kannada · Malayalam · Marathi · English**.
 
+**Live UI:** https://echora-eosin.vercel.app — the interface only; dubbing needs the Python backend running
+locally (see [Quick start](#quick-start)).
+
 <p align="center">
   <img src="docs/screenshot-home.png" width="380" alt="Echora start screen" />
   &nbsp;
