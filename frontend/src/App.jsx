@@ -24,13 +24,31 @@ import {
   Users,
 } from "lucide-react";
 
+const SPEAKER_COLORS = ["#1d4ed8", "#b45309", "#047857", "#7c3aed", "#be123c", "#0e7490"];
+const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
 // Pipeline steps — keyed to actual backend stage labels
 const PIPELINE_STEPS = [
-  { id: "extracting_audio",   icon: Film,   label: "Audio Track Separation",         detail: "Demuxing vocal track from source video" },
-  { id: "transcribing",       icon: Mic,    label: "Speech Recognition (Whisper)",   detail: "Generating synchronized transcript" },
-  { id: "translating",        icon: Globe,  label: "Neural Translation Engine",      detail: "Adapting idioms & conversational grammar" },
+  { id: "extracting_audio",   icon: Film,   label: "Audio Extraction",               detail: "Demuxing the soundtrack from the source video" },
+  { id: "separating_vocals",  icon: Layers, label: "Voice / Background Separation",  detail: "Isolating the voices from music and ambience (Demucs)" },
+  { id: "identifying_speakers", icon: Users, label: "Speaker Detection",            detail: "Finding who speaks when, so each person keeps their own voice" },
+  { id: "transcribing",       icon: Mic,    label: "Speech Recognition (Whisper)",   detail: "Word-timed transcript of the original speech" },
+  { id: "translating",        icon: Globe,  label: "Translation",                    detail: "Translating the transcript into the target language" },
   { id: "synthesizing",       icon: Wand2,  label: "Voice Cloning & Synthesis",      detail: "Synthesizing target audio conditioned on original speaker" },
   { id: "assembling_video",   icon: Video,  label: "Final Audio/Video Remuxing",     detail: "Rebuilding container with synced speech" },
+  { id: "lip_syncing",        icon: User,   label: "Lip Sync (optional)",            detail: "Redrawing the speaker's mouth to match the new speech (Wav2Lip)" },
+];
+
+// Spoken-language choices used if the backend can't be reached
+const DEFAULT_SOURCE_LANGUAGES = [
+  { code: "auto", name: "Auto-detect" },
+  { code: "ta", name: "Tamil" },
+  { code: "en", name: "English" },
+  { code: "hi", name: "Hindi" },
+  { code: "te", name: "Telugu" },
+  { code: "kn", name: "Kannada" },
+  { code: "ml", name: "Malayalam" },
+  { code: "mr", name: "Marathi" },
 ];
 
 // Map backend stage string to step index
@@ -55,7 +73,11 @@ export default function App() {
   const [isRecordedClip, setIsRecordedClip] = useState(false);
   const [previewUrl, setPreviewUrl] = useState(null);
   const [targetLang, setTargetLang] = useState("");
-  const [genderPref, setGenderPref] = useState("auto"); // 'auto' | 'male' | 'female'
+  const [sourceLanguages, setSourceLanguages] = useState(DEFAULT_SOURCE_LANGUAGES);
+  const [sourceLang, setSourceLang] = useState("auto");
+  const [lipSync, setLipSync] = useState(false);
+  const [numSpeakers, setNumSpeakers] = useState("auto");
+  const [lipSyncAvailable, setLipSyncAvailable] = useState(false);
   const [dragOver, setDragOver] = useState(false);
 
   // Job state
@@ -75,14 +97,16 @@ export default function App() {
   // Fetch languages and model status on mount
   useEffect(() => {
     fetchLanguages()
-      .then((langs) => {
+      .then(({ languages: langs, sourceLanguages: srcLangs, lipSyncAvailable: canLipSync }) => {
         setLanguages(langs);
+        if (srcLangs.length > 0) setSourceLanguages(srcLangs);
+        setLipSyncAvailable(canLipSync);
         if (langs.length > 0) setTargetLang(langs[0].code);
       })
       .catch((err) => {
         setLangsError(err.message);
         const fallback = [
-          { code: "en",  name: "English",   cloning: true,  model: "Chatterbox" },
+          { code: "en",  name: "English",   cloning: true,  model: "Chatterbox Multilingual" },
           { code: "ta",  name: "Tamil",     cloning: true,  model: "IndicF5" },
           { code: "hi",  name: "Hindi",     cloning: true,  model: "IndicF5" },
           { code: "te",  name: "Telugu",    cloning: true,  model: "IndicF5" },
@@ -196,7 +220,7 @@ export default function App() {
     setActiveStep(0);
 
     try {
-      const result = await uploadVideo(videoFile, targetLang, genderPref);
+      const result = await uploadVideo(videoFile, targetLang, sourceLang, lipSync && lipSyncAvailable, numSpeakers);
       const id = result.job_id || result; // handle both old and new response shapes
       if (result.warning) setUploadWarning(result.warning);
       setJobId(id);
@@ -206,7 +230,7 @@ export default function App() {
       setJobStatus("error");
       setErrorMsg(err.message);
     }
-  }, [videoFile, targetLang, genderPref, startPolling]);
+  }, [videoFile, targetLang, sourceLang, lipSync, lipSyncAvailable, numSpeakers, startPolling]);
 
   // Reset form
   const handleReset = useCallback(() => {
@@ -430,10 +454,65 @@ export default function App() {
 
             <div className="section-divider" />
 
-            {/* Step 2: Language Selection */}
+            {/* Step 2: Spoken language */}
+            <div className="form-section-title">
+              <Mic size={18} className="form-section-icon" strokeWidth={2.2} />
+              <span>Step 2: Language Spoken in the Video</span>
+            </div>
+            <p style={{ fontSize: "0.78rem", color: "var(--navy-500)", margin: "-4px 0 10px" }}>
+              Picking it explicitly is more accurate than auto-detect, especially for short clips.
+            </p>
+
+            <div className="language-grid" role="radiogroup" aria-label="Select the spoken language">
+              {sourceLanguages.map((lang) => {
+                const isSelected = sourceLang === lang.code;
+                return (
+                  <div
+                    key={lang.code}
+                    className={`language-card ${isSelected ? "selected" : ""}`}
+                    onClick={() => setSourceLang(lang.code)}
+                    role="radio"
+                    aria-checked={isSelected}
+                    tabIndex={0}
+                    onKeyDown={(e) => e.key === "Enter" && setSourceLang(lang.code)}
+                  >
+                    <span className="language-card-name">{lang.name}</span>
+                    <span className="language-card-code">{lang.code === "auto" ? "AUTO" : lang.code.toUpperCase()}</span>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div style={{ marginTop: "14px", textAlign: "left" }}>
+              <span style={{ fontSize: "0.86rem", fontWeight: 600 }}>How many people speak?</span>
+              <span style={{ display: "block", fontSize: "0.76rem", color: "var(--navy-500)", margin: "2px 0 8px" }}>
+                Each person gets their own cloned voice. Auto-detect works for most videos; choose the number if
+                two similar-sounding voices get mixed up.
+              </span>
+              <div className="language-grid" role="radiogroup" aria-label="Number of speakers">
+                {["auto", "1", "2", "3", "4"].map((n) => (
+                  <div
+                    key={n}
+                    className={`language-card ${numSpeakers === n ? "selected" : ""}`}
+                    onClick={() => setNumSpeakers(n)}
+                    role="radio"
+                    aria-checked={numSpeakers === n}
+                    tabIndex={0}
+                    onKeyDown={(e) => e.key === "Enter" && setNumSpeakers(n)}
+                  >
+                    <span className="language-card-name">{n === "auto" ? "Auto" : n}</span>
+                    <span className="language-card-code">{n === "auto" ? "DETECT" : n === "1" ? "PERSON" : "PEOPLE"}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="section-divider" />
+
+            {/* Step 3: Target language */}
             <div className="form-section-title">
               <Globe size={18} className="form-section-icon" strokeWidth={2.2} />
-              <span>Step 2: Target Language</span>
+              <span>Step 3: Dub Into</span>
             </div>
 
             <div className="language-grid" role="radiogroup" aria-label="Select target language">
@@ -462,66 +541,30 @@ export default function App() {
               </p>
             )}
 
-            <div className="section-divider" />
-
-            {/* Step 3: Speaker Voice Gender Profile */}
-            <div className="form-section-title">
-              <Sparkles size={18} className="form-section-icon" strokeWidth={2.2} />
-              <span>Step 3: Speaker Voice Gender Profile</span>
-            </div>
-
-            <div className="gender-grid" role="radiogroup" aria-label="Select speaker voice gender profile">
-              <div
-                className={`gender-card ${genderPref === "auto" ? "selected" : ""}`}
-                onClick={() => setGenderPref("auto")}
-                role="radio"
-                aria-checked={genderPref === "auto"}
-                tabIndex={0}
-                onKeyDown={(e) => e.key === "Enter" && setGenderPref("auto")}
-              >
-                <div className="gender-card-icon">
-                  <Sparkles size={18} strokeWidth={2.2} />
-                </div>
-                <div className="gender-card-info">
-                  <span className="gender-card-title">Auto Detect (Acoustic AI)</span>
-                  <span className="gender-card-desc">Scientific pYIN pitch &amp; formant analysis automatically identifies male or female</span>
-                </div>
-              </div>
-
-              <div
-                className={`gender-card ${genderPref === "male" ? "selected" : ""}`}
-                onClick={() => setGenderPref("male")}
-                role="radio"
-                aria-checked={genderPref === "male"}
-                tabIndex={0}
-                onKeyDown={(e) => e.key === "Enter" && setGenderPref("male")}
-              >
-                <div className="gender-card-icon">
-                  <User size={18} strokeWidth={2.2} />
-                </div>
-                <div className="gender-card-info">
-                  <span className="gender-card-title">Male Voice</span>
-                  <span className="gender-card-desc">Forces male neural actor in target language (Midhun / Valluvar / Madhur)</span>
-                </div>
-              </div>
-
-              <div
-                className={`gender-card ${genderPref === "female" ? "selected" : ""}`}
-                onClick={() => setGenderPref("female")}
-                role="radio"
-                aria-checked={genderPref === "female"}
-                tabIndex={0}
-                onKeyDown={(e) => e.key === "Enter" && setGenderPref("female")}
-              >
-                <div className="gender-card-icon">
-                  <Users size={18} strokeWidth={2.2} />
-                </div>
-                <div className="gender-card-info">
-                  <span className="gender-card-title">Female Voice</span>
-                  <span className="gender-card-desc">Forces female neural actor in target language (Sobhana / Pallavi / Swara)</span>
-                </div>
-              </div>
-            </div>
+            {lipSyncAvailable && (
+              <>
+                <div className="section-divider" />
+                <label
+                  htmlFor="lip-sync-toggle"
+                  style={{ display: "flex", gap: "10px", alignItems: "flex-start", cursor: "pointer", textAlign: "left" }}
+                >
+                  <input
+                    id="lip-sync-toggle"
+                    type="checkbox"
+                    checked={lipSync}
+                    onChange={(e) => setLipSync(e.target.checked)}
+                    style={{ marginTop: "4px", width: "16px", height: "16px" }}
+                  />
+                  <span>
+                    <strong style={{ fontSize: "0.9rem" }}>Lip sync the speaker</strong>
+                    <span style={{ display: "block", fontSize: "0.78rem", color: "var(--navy-500)" }}>
+                      Redraws the main face's mouth to match the new speech (Wav2Lip, runs on CPU — adds a few
+                      minutes). Personal / non-commercial use only.
+                    </span>
+                  </span>
+                </label>
+              </>
+            )}
 
             <div className="section-divider" />
 
@@ -688,6 +731,103 @@ export default function App() {
               </div>
             )}
 
+            {(jobDetails?.transcript || jobDetails?.translated_text) && (
+              <div className="acoustic-verification-panel" style={{ textAlign: "left" }}>
+                <div className="acoustic-panel-header">
+                  <div className="acoustic-panel-badge">
+                    <Globe size={16} strokeWidth={2.4} />
+                    <span>Check the meaning</span>
+                  </div>
+                </div>
+                {(jobDetails.acoustic_meta?.script?.length > 1 || jobDetails.acoustic_meta?.num_speakers > 1) ? (
+                  <div style={{ display: "grid", gap: "8px", marginTop: "8px" }}>
+                    <span className="metric-label">
+                      {jobDetails.acoustic_meta.num_speakers} speaker(s) · {jobDetails.acoustic_meta.script.length} line(s)
+                      {jobDetails.acoustic_meta.translation_provider ? ` · ${jobDetails.acoustic_meta.translation_provider}` : ""}
+                    </span>
+                    {jobDetails.acoustic_meta.script.map((ln) => (
+                      <div
+                        key={ln.id}
+                        style={{ borderLeft: `3px solid ${SPEAKER_COLORS[(ln.speaker - 1) % SPEAKER_COLORS.length]}`, paddingLeft: "10px" }}
+                      >
+                        <div style={{ fontSize: "0.72rem", fontWeight: 700, color: SPEAKER_COLORS[(ln.speaker - 1) % SPEAKER_COLORS.length] }}>
+                          Speaker {ln.speaker} · {fmtTime(ln.start)}–{fmtTime(ln.end)}
+                        </div>
+                        <div style={{ fontSize: "0.84rem", lineHeight: 1.45 }}>{ln.corrected || ln.text}</div>
+                        <div style={{ fontSize: "0.84rem", lineHeight: 1.45, color: "var(--navy-500)" }}>→ {ln.translation || "—"}</div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                <div style={{ display: "grid", gap: "10px", marginTop: "8px" }}>
+                  <div>
+                    <span className="metric-label">
+                      Heard ({(jobDetails.source_lang || "auto").toUpperCase()}
+                      {jobDetails.acoustic_meta?.asr_model ? ` · ${jobDetails.acoustic_meta.asr_model}` : ""})
+                    </span>
+                    <p style={{ margin: "4px 0 0", fontSize: "0.86rem", lineHeight: 1.5 }}>{jobDetails.transcript || "—"}</p>
+                  </div>
+                  {jobDetails.acoustic_meta?.corrected_transcript &&
+                    jobDetails.acoustic_meta.corrected_transcript !== jobDetails.transcript && (
+                    <div>
+                      <span className="metric-label">Corrected by the translator (listened to the audio)</span>
+                      <p style={{ margin: "4px 0 0", fontSize: "0.86rem", lineHeight: 1.5 }}>
+                        {jobDetails.acoustic_meta.corrected_transcript}
+                      </p>
+                    </div>
+                  )}
+                  <div>
+                    <span className="metric-label">
+                      Dubbed as ({(jobDetails.target_lang || "").toUpperCase()}
+                      {jobDetails.acoustic_meta?.translation_provider ? ` · ${jobDetails.acoustic_meta.translation_provider}` : ""})
+                    </span>
+                    <p style={{ margin: "4px 0 0", fontSize: "0.86rem", lineHeight: 1.5 }}>{jobDetails.translated_text || "—"}</p>
+                  </div>
+                </div>
+                )}
+                {jobDetails.acoustic_meta?.translation_provider &&
+                  !String(jobDetails.acoustic_meta.translation_provider).startsWith("gemini") && (
+                  <div style={{ padding: "0.5rem 0.75rem", background: "#eff6ff", borderRadius: "6px", fontSize: "0.78rem", color: "#1e3a8a", marginTop: "0.6rem" }}>
+                    ℹ Translated with {jobDetails.acoustic_meta.translation_provider}, which is literal and often misses
+                    colloquial meaning. Add a free <code>GEMINI_API_KEY</code> to <code>backend/.env</code> for
+                    much better translations.
+                  </div>
+                )}
+                {jobDetails.acoustic_meta?.language_forced === false &&
+                  jobDetails.acoustic_meta?.language_probability > 0 &&
+                  jobDetails.acoustic_meta.language_probability < 0.6 && (
+                  <div style={{ padding: "0.5rem 0.75rem", background: "#fef3c7", borderRadius: "6px", fontSize: "0.78rem", color: "#92400e", marginTop: "0.6rem" }}>
+                    ⚠ The spoken language was auto-detected with low confidence
+                    ({Math.round(jobDetails.acoustic_meta.language_probability * 100)}%). If the transcript looks wrong,
+                    run it again with the spoken language selected.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {jobDetails?.acoustic_meta?.lip_sync && (
+              <div
+                style={{
+                  padding: "0.5rem 0.75rem", borderRadius: "6px", fontSize: "0.78rem", margin: "0 0 0.75rem",
+                  background: jobDetails.acoustic_meta.lip_sync.error ? "#fef3c7" : "#ecfdf5",
+                  color: jobDetails.acoustic_meta.lip_sync.error ? "#92400e" : "#065f46",
+                }}
+              >
+                {jobDetails.acoustic_meta.lip_sync.error
+                  ? <>⚠ Lip sync was skipped: {jobDetails.acoustic_meta.lip_sync.error}</>
+                  : <>
+                      👄 Lip synced {jobDetails.acoustic_meta.lip_sync.synced_frames} of {jobDetails.acoustic_meta.lip_sync.frames} frames.
+                      {(jobDetails.acoustic_meta.lip_sync.speakers || []).map((s) => (
+                        <span key={s.speaker} style={{ display: "block" }}>
+                          Speaker {s.speaker}: {s.face_found
+                            ? `face found, ${s.frames_synced} frames synced`
+                            : "not visible on screen (voice only)"}
+                        </span>
+                      ))}
+                    </>}
+              </div>
+            )}
+
             <div className="output-player-wrapper">
               <video
                 src={getDownloadUrl(jobId)}
@@ -757,10 +897,11 @@ export default function App() {
       {/* ── Architectural Features Strip ── */}
       <div className="features-strip" aria-label="System architecture">
         {[
-          { label: "Whisper Neural ASR",      icon: Mic },
-          { label: "Automated Translation",   icon: Globe },
-          { label: "Chatterbox (English)",     icon: Wand2 },
-          { label: "IndicF5 (Indian Lang.)",  icon: Cpu },
+          { label: "Whisper large-v3-turbo",   icon: Mic },
+          { label: "Demucs Voice Separation",  icon: Layers },
+          { label: "Translation",              icon: Globe },
+          { label: "Chatterbox Multilingual",  icon: Wand2 },
+          { label: "IndicF5 (Indian Lang.)",   icon: Cpu },
           { label: "FFmpeg AV Assembly",       icon: Film },
         ].map(({ label, icon: Icon }) => (
           <div className="feature-pill-badge" key={label}>
@@ -773,7 +914,7 @@ export default function App() {
       {/* ── Global Footer ── */}
       <footer className="global-footer">
         <p className="footer-copy">Echora Neural Dubbing Engine · Full Local Sovereignty</p>
-        <p className="footer-tech">Engineered with FastAPI · PyTorch · Vite &amp; React · Zero External Telemetry</p>
+        <p className="footer-tech">Engineered with FastAPI · PyTorch · Vite &amp; React · Translation may use Google Translate (see TRANSLATE_PROVIDERS)</p>
       </footer>
     </div>
   );

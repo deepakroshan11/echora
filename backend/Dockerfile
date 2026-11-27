@@ -3,8 +3,9 @@
 # Port 7860 is HF Spaces' expected default port.
 #
 # Model download policy:
-#   - Whisper "base" is baked into the image at build time (~150 MB).
-#   - Chatterbox and IndicF5 are downloaded at FIRST RUN and cached in a volume.
+#   - Whisper large-v3-turbo (faster-whisper, ~1.6 GB) is baked into the image.
+#   - Chatterbox Multilingual, IndicF5 (gated: needs HF_TOKEN) and Demucs are
+#     downloaded at FIRST RUN and cached in a volume.
 #     This avoids bloating the image with multi-GB model weights.
 #   - Set CHATTERBOX_LOCAL / INDICF5_LOCAL env vars to override cache paths.
 
@@ -23,14 +24,13 @@ WORKDIR /app
 
 # ── Python dependencies (cached layer — only rebuilds if requirements change) ──
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt  && pip install --no-cache-dir --no-deps f5-tts==1.2.0
 
 # ── Application code ───────────────────────────────────────────────────────────
 COPY . .
 
-# ── Pre-download Whisper "base" at build time ──────────────────────────────────
-# Saves 30-60 s on every cold start. Does NOT download Chatterbox or IndicF5.
-RUN python -c "import whisper; whisper.load_model('base')"
+# ── Pre-download the ASR model at build time ───────────────────────────────────
+RUN python -c "from faster_whisper import WhisperModel; WhisperModel('large-v3-turbo', device='cpu', compute_type='int8')"  && python -c "from services.transcribe import _ensure_ct2; _ensure_ct2('vasista22/whisper-tamil-medium')"
 
 # ── Directories ────────────────────────────────────────────────────────────────
 RUN mkdir -p uploads outputs
@@ -40,7 +40,11 @@ EXPOSE 7860
 
 # ── Environment defaults (override in HF Spaces Settings → Variables) ──────────
 ENV TRANSLATE_URL=http://localhost:5000/translate
-ENV WHISPER_MODEL=base
+ENV WHISPER_MODEL=large-v3-turbo
+# gemini needs GEMINI_API_KEY (free tier) and is skipped without it; "libretranslate" keeps text on your machine
+ENV TRANSLATE_PROVIDERS=gemini,google,libretranslate
+ENV ECHORA_SEPARATE_VOCALS=auto
+ENV ECHORA_LOW_MEMORY=1
 ENV UPLOADS_DIR=uploads
 ENV OUTPUTS_DIR=outputs
 ENV MAX_UPLOAD_MB=200

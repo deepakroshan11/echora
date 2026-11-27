@@ -11,15 +11,21 @@
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 /**
- * Fetch the list of supported target languages.
- * Each language now includes: { code, name, cloning, model }
- * @returns {Promise<Array<{code: string, name: string, cloning: boolean, model: string}>>}
+ * Fetch supported target languages and selectable spoken (source) languages.
+ * @returns {Promise<{
+ *   languages: Array<{code: string, name: string, cloning: boolean, model: string}>,
+ *   sourceLanguages: Array<{code: string, name: string}>,
+ * }>}
  */
 export async function fetchLanguages() {
   const res = await fetch(`${API_BASE}/languages`);
   if (!res.ok) throw new Error(`Failed to fetch languages: ${res.status}`);
   const data = await res.json();
-  return data.languages;
+  return {
+    languages: data.languages,
+    sourceLanguages: data.source_languages || [],
+    lipSyncAvailable: !!data.lip_sync_available,
+  };
 }
 
 /**
@@ -36,14 +42,18 @@ export async function fetchModelStatus() {
  * Upload a video file and start the dubbing job.
  * @param {File} videoFile
  * @param {string} targetLanguage  — BCP-47 code (e.g. "en", "ta")
- * @param {string} gender          — 'auto' | 'male' | 'female' (deprecated hint; not used for voice selection)
+ * @param {string} sourceLanguage  — spoken language code, or "auto" to let Whisper detect it
+ * @param {boolean} lipSync        — re-render the speakers' mouths (Wav2Lip, slower)
+ * @param {string} numSpeakers     — "auto" or "1".."4": how many people talk in the video
  * @returns {Promise<{job_id: string, warning: string|null}>}
  */
-export async function uploadVideo(videoFile, targetLanguage, gender = "auto") {
+export async function uploadVideo(videoFile, targetLanguage, sourceLanguage = "auto", lipSync = false, numSpeakers = "auto") {
   const formData = new FormData();
   formData.append("video", videoFile);
   formData.append("target_language", targetLanguage);
-  formData.append("gender", gender || "auto");
+  formData.append("source_language", sourceLanguage || "auto");
+  formData.append("lip_sync", lipSync ? "true" : "false");
+  formData.append("num_speakers", numSpeakers || "auto");
 
   const res = await fetch(`${API_BASE}/upload`, {
     method: "POST",

@@ -1,58 +1,78 @@
 """
-services/model_router.py — Echora Model-Routing Layer
+services/model_router.py — Echora model-routing layer.
 
-Maps supported target language codes to verified synthesis model configurations.
-Models are loaded lazily and cached — never re-initialized per request.
-A thread lock prevents duplicate concurrent initialization.
+Maps each target language to a voice-cloning TTS model. Models are loaded
+lazily, cached, and guarded by a lock so concurrent jobs never double-load.
 
-Supported routes:
-  en          → Chatterbox (ResembleAI, zero-shot cross-lingual, MIT licensed)
-  ta/hi/te/
-  kn/ml/mr    → IndicF5 (AI4Bharat, zero-shot Indian-language TTS, MIT licensed)
-               Fallback: Chatterbox (labelled as non-cloning fallback)
+Routes
+  en                 → Chatterbox Multilingual (ResembleAI, MIT)
+  hi                 → IndicF5 (AI4Bharat, MIT); fallback Chatterbox Multilingual (Hindi)
+  ta / te / kn / ml / mr → IndicF5
 
-Fallback policy:
-  - Fallback to a preset voice is NEVER done silently.
-  - If IndicF5 is unavailable, the route is marked UNAVAILABLE and the caller
-    must surface a clear error to the user.
-  - An opt-in Chatterbox fallback (cross-lingual, lower quality) is available
-    but must be explicitly requested via ECHORA_INDIC_FALLBACK=chatterbox env var.
+  Both models are zero-shot cloners: the original speaker's reference clip
+  directly conditions the output voice.
+
+Fallback policy
+  A fallback is only ever used if the fallback model can actually speak the
+  target language. (Previously Tamil/Telugu/… text was handed to the
+  English-only Chatterbox model when IndicF5 failed to load, which produced
+  unintelligible audio in a voice that did not match the speaker.)
+  ECHORA_INDIC_FALLBACK=chatterbox enables the Hindi → Chatterbox fallback.
+  For languages Chatterbox cannot speak, a clear error is raised instead.
+
+Memory
+  ECHORA_LOW_MEMORY=1 (default) keeps only one TTS model in RAM at a time —
+  loading one releases the other. Chatterbox Multilingual needs ~3.5 GB and
+  IndicF5 ~1.5 GB; on an 8 GB machine holding both plus Whisper is too much.
 """
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
+import sys
 import threading
+import types
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 logger = logging.getLogger("echora.model_router")
 
 # ── Environment toggles ────────────────────────────────────────────────────────
-# Set ECHORA_INDIC_FALLBACK=chatterbox to allow Chatterbox as an explicit,
-# labelled fallback for Indian languages when IndicF5 is unavailable.
 INDIC_FALLBACK_MODE = os.environ.get("ECHORA_INDIC_FALLBACK", "none").strip().lower()
 
-# Local cache dirs (override via env)
-CHATTERBOX_LOCAL = os.environ.get(
-    "CHATTERBOX_LOCAL",
-    str(Path.home() / ".cache" / "huggingface" / "hub" /
-        "models--ResembleAI--chatterbox" / "snapshots" /
-        "05e904af2b5c7f8e482687a9d7336c5c824467d9"),
+HF_HUB_CACHE = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache" / "huggingface" / "hub"))
+CHATTERBOX_LOCAL = os.environ.get("CHATTERBOX_LOCAL", "")
+INDICF5_LOCAL = os.environ.get("INDICF5_LOCAL", "")
+INDICF5_REPO = "ai4bharat/IndicF5"
+
+CHATTERBOX_MTL_FILES = (
+    "ve.pt", "t3_mtl23ls_v2.safetensors", "s3gen.pt",
+    "grapheme_mtl_merged_expanded_v1.json", "conds.pt", "Cangjie5_TC.json",
 )
-INDICF5_LOCAL = os.environ.get(
-    "INDICF5_LOCAL",
-    str(Path.home() / ".cache" / "huggingface" / "hub" / "models--ai4bharat--IndicF5"),
-)
+INDICF5_FILES = ("model.safetensors", "checkpoints/vocab.txt")
+
+
+def _low_memory() -> bool:
+    return os.environ.get("ECHORA_LOW_MEMORY", "1").strip() not in ("0", "false", "off")
+
+
+def _fallback_mode() -> str:
+    """Re-read .env so the fallback policy can change without a restart."""
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(override=True)
+    except Exception:
+        pass
+    return os.environ.get("ECHORA_INDIC_FALLBACK", INDIC_FALLBACK_MODE).strip().lower()
 
 
 class ModelBackend(str, Enum):
     CHATTERBOX = "chatterbox"
     INDICF5 = "indicf5"
-    EDGE_TTS = "edge_tts"      # preset voice — NOT a cloning model
     UNAVAILABLE = "unavailable"
 
 
@@ -68,62 +88,23 @@ class RouteConfig:
 
 
 # ── Verified language routing table ───────────────────────────────────────────
-# Each entry documents exactly what the model can do and whether it constitutes
-# genuine cross-lingual voice conditioning on the original speaker's reference.
-#
-# IndicF5 documented languages (ai4bharat/IndicF5 README, verified 2025-10):
-#   Assamese (as), Bengali (bn), Gujarati (gu), Hindi (hi), Kannada (kn),
-#   Maithili (mai), Malayalam (ml), Marathi (mr), Odia (or), Punjabi (pa),
-#   Sanskrit (sa), Sindhi (sd), Tamil (ta), Telugu (te), Urdu (ur)
-#
-# Chatterbox documented languages (resemble-ai/chatterbox README, verified 2025-10):
-#   English — primary. Cross-lingual zero-shot is possible for many scripts but
-#   official quality guarantees apply only to English.
+# IndicF5 (ai4bharat/IndicF5 model card): as, bn, gu, hi, kn, ml, mr, or, pa, ta, te
+# Chatterbox Multilingual (chatterbox.mtl_tts.SUPPORTED_LANGUAGES): 23 languages
+#   incl. en and hi — but NOT ta / te / kn / ml / mr.
 
 LANGUAGE_ROUTES: dict[str, RouteConfig] = {
-    "en": RouteConfig(
-        lang_code="en",
-        backend=ModelBackend.CHATTERBOX,
-        is_cloning=True,
-        notes="Chatterbox zero-shot — reference audio directly conditions generation.",
-    ),
-    "ta": RouteConfig(
-        lang_code="ta",
-        backend=ModelBackend.INDICF5,
-        is_cloning=True,
-        notes="IndicF5 zero-shot Tamil — reference audio + reference transcript required.",
-    ),
-    "hi": RouteConfig(
-        lang_code="hi",
-        backend=ModelBackend.INDICF5,
-        is_cloning=True,
-        notes="IndicF5 zero-shot Hindi.",
-    ),
-    "te": RouteConfig(
-        lang_code="te",
-        backend=ModelBackend.INDICF5,
-        is_cloning=True,
-        notes="IndicF5 zero-shot Telugu.",
-    ),
-    "kn": RouteConfig(
-        lang_code="kn",
-        backend=ModelBackend.INDICF5,
-        is_cloning=True,
-        notes="IndicF5 zero-shot Kannada.",
-    ),
-    "ml": RouteConfig(
-        lang_code="ml",
-        backend=ModelBackend.INDICF5,
-        is_cloning=True,
-        notes="IndicF5 zero-shot Malayalam.",
-    ),
-    "mr": RouteConfig(
-        lang_code="mr",
-        backend=ModelBackend.INDICF5,
-        is_cloning=True,
-        notes="IndicF5 zero-shot Marathi.",
-    ),
+    "en": RouteConfig("en", ModelBackend.CHATTERBOX, True,
+                      notes="Chatterbox Multilingual zero-shot cloning (English)."),
+    "hi": RouteConfig("hi", ModelBackend.INDICF5, True,
+                      fallback_backend=ModelBackend.CHATTERBOX, fallback_is_cloning=True,
+                      notes="IndicF5 Hindi; Chatterbox Multilingual Hindi as opt-in fallback."),
+    "ta": RouteConfig("ta", ModelBackend.INDICF5, True, notes="IndicF5 zero-shot Tamil."),
+    "te": RouteConfig("te", ModelBackend.INDICF5, True, notes="IndicF5 zero-shot Telugu."),
+    "kn": RouteConfig("kn", ModelBackend.INDICF5, True, notes="IndicF5 zero-shot Kannada."),
+    "ml": RouteConfig("ml", ModelBackend.INDICF5, True, notes="IndicF5 zero-shot Malayalam."),
+    "mr": RouteConfig("mr", ModelBackend.INDICF5, True, notes="IndicF5 zero-shot Marathi."),
 }
+
 
 # ── Model state tracking ───────────────────────────────────────────────────────
 @dataclass
@@ -140,10 +121,39 @@ _chatterbox_state = ModelState()
 _indicf5_state = ModelState()
 
 
-# ── Chatterbox loader ──────────────────────────────────────────────────────────
+def _release(state: ModelState, name: str) -> None:
+    """Drop a loaded model so its memory can be reclaimed (it reloads on next use)."""
+    with state.lock:
+        if state.model is None:
+            return
+        logger.info("Low-memory mode: releasing %s to make room.", name)
+        state.model = None
+        state.available = False
+        state.initialized = False
+        state.error = ""
+    gc.collect()
+
+
+def release_all() -> None:
+    """Free every loaded TTS model (low-memory mode, before Whisper runs)."""
+    _release(_chatterbox_state, "Chatterbox")
+    _release(_indicf5_state, "IndicF5")
+
+
+def _find_snapshot(repo_dir: str, required: tuple[str, ...]) -> Path | None:
+    """Return the newest cached HF snapshot of repo_dir that contains all required files."""
+    snaps = HF_HUB_CACHE / repo_dir / "snapshots"
+    if not snaps.is_dir():
+        return None
+    candidates = [p for p in snaps.iterdir() if p.is_dir() and all((p / f).exists() for f in required)]
+    return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+
+# ── Chatterbox Multilingual loader ─────────────────────────────────────────────
 
 def _load_chatterbox() -> ModelState:
-    global _chatterbox_state
+    if _low_memory() and _indicf5_state.model is not None:
+        _release(_indicf5_state, "IndicF5")
     with _chatterbox_state.lock:
         if _chatterbox_state.initialized:
             return _chatterbox_state
@@ -152,19 +162,22 @@ def _load_chatterbox() -> ModelState:
             if getattr(perth, "PerthImplicitWatermarker", None) is None:
                 perth.PerthImplicitWatermarker = getattr(perth, "DummyWatermarker", None)
 
-            from chatterbox.tts import ChatterboxTTS
-            local = Path(CHATTERBOX_LOCAL)
-            if local.exists():
-                logger.info("Loading Chatterbox from local cache: %s", local)
-                model = ChatterboxTTS.from_local(local, device="cpu")
+            from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+
+            local = Path(CHATTERBOX_LOCAL) if CHATTERBOX_LOCAL else _find_snapshot(
+                "models--ResembleAI--chatterbox", CHATTERBOX_MTL_FILES)
+            if local and local.exists():
+                logger.info("Loading Chatterbox Multilingual from local cache: %s", local)
+                model = ChatterboxMultilingualTTS.from_local(local, device="cpu")
             else:
-                logger.info("Downloading Chatterbox from HuggingFace Hub…")
-                model = ChatterboxTTS.from_pretrained(device="cpu")
+                logger.info("Downloading Chatterbox Multilingual from HuggingFace Hub…")
+                model = ChatterboxMultilingualTTS.from_pretrained(device="cpu")
 
             _chatterbox_state.model = model
             _chatterbox_state.available = True
-            _chatterbox_state.version = "ResembleAI/chatterbox"
-            logger.info("Chatterbox ready (sr=%d).", model.sr)
+            _chatterbox_state.error = ""
+            _chatterbox_state.version = "ResembleAI/chatterbox (multilingual v2)"
+            logger.info("Chatterbox Multilingual ready (sr=%d).", model.sr)
         except Exception as exc:
             _chatterbox_state.error = str(exc)
             logger.error("Chatterbox init failed: %s", exc)
@@ -175,41 +188,100 @@ def _load_chatterbox() -> ModelState:
 
 # ── IndicF5 loader ─────────────────────────────────────────────────────────────
 
+class IndicF5Engine:
+    """IndicF5 weights loaded into the f5_tts CFM/DiT + Vocos classes."""
+    sr = 24_000
+    hop_length = 256
+
+    def __init__(self, model, vocoder, snapshot: Path):
+        self.model = model
+        self.vocoder = vocoder
+        self.snapshot = snapshot
+
+
+def _import_f5():
+    """
+    Import the f5_tts inference pieces.
+
+    f5_tts.model/__init__ also imports the *training* Trainer, which drags in
+    wandb / datasets / accelerate (and a numpy-2-only pyarrow). Inference
+    never touches it, so a placeholder module is registered first.
+    """
+    if "f5_tts.model.trainer" not in sys.modules:
+        stub = types.ModuleType("f5_tts.model.trainer")
+        stub.Trainer = None
+        sys.modules["f5_tts.model.trainer"] = stub
+    from f5_tts.infer import utils_infer
+    from f5_tts.model import CFM, DiT
+    from f5_tts.model.utils import get_tokenizer
+    return utils_infer, CFM, DiT, get_tokenizer
+
+
 def _load_indicf5() -> ModelState:
-    global _indicf5_state
+    if _low_memory() and _chatterbox_state.model is not None:
+        _release(_chatterbox_state, "Chatterbox")
     with _indicf5_state.lock:
         if _indicf5_state.initialized:
             return _indicf5_state
         try:
-            # IndicF5 requires: transformers, torch, soundfile
-            # Model card: https://huggingface.co/ai4bharat/IndicF5
-            from transformers import pipeline as hf_pipeline
             import torch
+            from safetensors.torch import load_file
 
-            device = 0 if torch.cuda.is_available() else -1
-            local = Path(INDICF5_LOCAL)
+            utils_infer, CFM, DiT, get_tokenizer = _import_f5()
 
-            if local.exists():
-                model_id = str(local)
-                logger.info("Loading IndicF5 from local cache: %s", model_id)
-            else:
-                model_id = "ai4bharat/IndicF5"
-                logger.info("Downloading IndicF5 from HuggingFace Hub: %s", model_id)
+            snap = Path(INDICF5_LOCAL) if INDICF5_LOCAL else _find_snapshot(
+                "models--ai4bharat--IndicF5", INDICF5_FILES)
+            if snap is None or not snap.exists():
+                from huggingface_hub import snapshot_download
+                logger.info("Downloading IndicF5 from HuggingFace Hub (gated — needs HF_TOKEN)…")
+                snap = Path(snapshot_download(
+                    INDICF5_REPO, allow_patterns=["model.safetensors", "checkpoints/vocab.txt", "config.json"],
+                    token=os.getenv("HF_TOKEN"),
+                ))
 
-            # IndicF5 is a text-to-speech pipeline that accepts reference audio
-            pipe = hf_pipeline(
-                "text-to-speech",
-                model=model_id,
-                device=device,
+            vocab_map, vocab_size = get_tokenizer(str(snap / "checkpoints" / "vocab.txt"), "custom")
+            # Architecture = F5-TTS v0 "Base" (what IndicF5 was trained with).
+            model = CFM(
+                transformer=DiT(
+                    dim=1024, depth=22, heads=16, ff_mult=2, text_dim=512, conv_layers=4,
+                    text_mask_padding=False, pe_attn_head=1,
+                    text_num_embeds=vocab_size, mel_dim=100,
+                ),
+                mel_spec_kwargs=dict(
+                    n_fft=1024, hop_length=IndicF5Engine.hop_length, win_length=1024,
+                    n_mel_channels=100, target_sample_rate=IndicF5Engine.sr, mel_spec_type="vocos",
+                ),
+                odeint_kwargs=dict(method="euler"),
+                vocab_char_map=vocab_map,
             )
-            _indicf5_state.model = pipe
+            state = load_file(str(snap / "model.safetensors"), device="cpu")
+            ema = {k.removeprefix("ema_model._orig_mod."): v for k, v in state.items()
+                   if k.startswith("ema_model._orig_mod.")}
+            voc = {k.removeprefix("vocoder._orig_mod."): v for k, v in state.items()
+                   if k.startswith("vocoder._orig_mod.")}
+            missing, unexpected = model.load_state_dict(ema, strict=False)
+            if missing or unexpected:
+                raise RuntimeError(
+                    f"IndicF5 weights do not match the model ({len(missing)} missing, "
+                    f"{len(unexpected)} unexpected keys) — f5-tts version mismatch?")
+            model.eval()
+
+            vocoder = utils_infer.load_vocoder(vocoder_name="vocos", is_local=False, device="cpu")
+            if voc:
+                vocoder.load_state_dict(voc, strict=False)
+            vocoder.eval()
+            del state, ema, voc
+
+            _indicf5_state.model = IndicF5Engine(model, vocoder, snap)
             _indicf5_state.available = True
-            _indicf5_state.version = model_id
-            logger.info("IndicF5 ready (device=%s).", "cuda" if device == 0 else "cpu")
+            _indicf5_state.error = ""
+            _indicf5_state.version = INDICF5_REPO
+            logger.info("IndicF5 ready (snapshot=%s, device=cpu, torch threads=%d).", snap, torch.get_num_threads())
         except ImportError as exc:
             _indicf5_state.error = (
-                f"IndicF5 dependency missing: {exc}. "
-                "Install: pip install transformers>=4.40.0"
+                f"IndicF5 dependency missing: {exc}. Install with: "
+                "pip install --no-deps f5-tts==1.2.0 && pip install vocos x-transformers torchdiffeq "
+                "ema-pytorch pydub rjieba"
             )
             logger.error("IndicF5 import failed: %s", exc)
         except Exception as exc:
@@ -224,31 +296,31 @@ def _load_indicf5() -> ModelState:
 
 class UnsupportedLanguageError(ValueError):
     """Raised when the target language has no available synthesis route."""
-    pass
 
 
 class ModelUnavailableError(RuntimeError):
     """Raised when the required model failed to initialize."""
-    pass
+
+
+class Resolution(NamedTuple):
+    backend: ModelBackend
+    is_cloning: bool
+    model_version: str
+    fallback_reason: str | None = None
 
 
 def get_route(lang_code: str) -> RouteConfig:
-    """
-    Return the RouteConfig for a given BCP-47 language code.
-    Raises UnsupportedLanguageError if the language is not in the routing table.
-    """
     route = LANGUAGE_ROUTES.get(lang_code)
     if route is None:
-        supported = sorted(LANGUAGE_ROUTES.keys())
         raise UnsupportedLanguageError(
             f"Language '{lang_code}' is not supported for voice cloning. "
-            f"Supported languages: {supported}"
+            f"Supported languages: {sorted(LANGUAGE_ROUTES)}"
         )
     return route
 
 
 def get_chatterbox():
-    """Return the initialized Chatterbox model or raise ModelUnavailableError."""
+    """Return the initialized Chatterbox Multilingual model or raise ModelUnavailableError."""
     state = _load_chatterbox()
     if not state.available:
         raise ModelUnavailableError(
@@ -258,100 +330,70 @@ def get_chatterbox():
     return state.model
 
 
-def get_indicf5():
-    """Return the initialized IndicF5 pipeline or raise ModelUnavailableError."""
+def get_indicf5() -> IndicF5Engine:
+    """Return the initialized IndicF5 engine or raise ModelUnavailableError."""
     state = _load_indicf5()
     if not state.available:
         raise ModelUnavailableError(
             f"IndicF5 TTS is not available: {state.error}. "
-            "Install transformers>=4.40.0 and ensure ai4bharat/IndicF5 can be downloaded. "
-            "Set ECHORA_INDIC_FALLBACK=chatterbox to use Chatterbox as an explicitly "
-            "labelled non-identity fallback."
+            "IndicF5 is a gated model: accept its licence at https://huggingface.co/ai4bharat/IndicF5 "
+            "and set HF_TOKEN in backend/.env."
         )
     return state.model
 
 
-def resolve_backend(lang_code: str) -> tuple[ModelBackend, bool, str]:
+def resolve_backend(lang_code: str) -> Resolution:
     """
-    Resolve which backend to actually use for a target language, considering
-    model availability and fallback policy.
+    Decide which backend to use for a target language.
 
-    Returns:
-        (backend, is_cloning, model_version_string)
-
-    Raises:
-        UnsupportedLanguageError — language not in routing table
-        ModelUnavailableError    — required model unavailable and no allowed fallback
+    Raises UnsupportedLanguageError (unknown language) or ModelUnavailableError
+    (required model failed and no usable fallback is allowed).
     """
     route = get_route(lang_code)
 
     if route.backend == ModelBackend.CHATTERBOX:
-        cb_state = _load_chatterbox()
-        if cb_state.available:
-            return ModelBackend.CHATTERBOX, True, cb_state.version
-        raise ModelUnavailableError(
-            f"Chatterbox is unavailable for language '{lang_code}': {cb_state.error}"
-        )
+        cb = _load_chatterbox()
+        if cb.available:
+            return Resolution(ModelBackend.CHATTERBOX, True, cb.version)
+        raise ModelUnavailableError(f"Chatterbox is unavailable for language '{lang_code}': {cb.error}")
 
     if route.backend == ModelBackend.INDICF5:
-        ind_state = _load_indicf5()
-        if ind_state.available:
-            return ModelBackend.INDICF5, True, ind_state.version
+        ind = _load_indicf5()
+        if ind.available:
+            return Resolution(ModelBackend.INDICF5, True, ind.version)
 
-        # IndicF5 unavailable — check fallback policy
-        try:
-            from dotenv import load_dotenv
-            load_dotenv(override=True)
-        except Exception:
-            pass
-        fallback_mode = os.environ.get("ECHORA_INDIC_FALLBACK", INDIC_FALLBACK_MODE).strip().lower()
-        if fallback_mode == "chatterbox":
-            cb_state = _load_chatterbox()
-            if cb_state.available:
-                logger.warning(
-                    "IndicF5 unavailable for '%s'. Using Chatterbox as explicit "
-                    "non-identity fallback (ECHORA_INDIC_FALLBACK=chatterbox). "
-                    "Output will NOT match the original speaker's voice identity.",
-                    lang_code,
-                )
-                return ModelBackend.CHATTERBOX, False, cb_state.version
+        if route.fallback_backend == ModelBackend.CHATTERBOX and _fallback_mode() == "chatterbox":
+            cb = _load_chatterbox()
+            if cb.available:
+                reason = (f"IndicF5 unavailable ({ind.error}). Used Chatterbox Multilingual for "
+                          f"'{lang_code}' instead — still cloned from the original speaker.")
+                logger.warning(reason)
+                return Resolution(ModelBackend.CHATTERBOX, route.fallback_is_cloning, cb.version, reason)
             raise ModelUnavailableError(
-                f"Both IndicF5 and Chatterbox (fallback) are unavailable for '{lang_code}'."
-            )
+                f"Both IndicF5 and the Chatterbox fallback are unavailable for '{lang_code}'.")
 
-        raise ModelUnavailableError(
-            f"IndicF5 is unavailable for language '{lang_code}': {ind_state.error}. "
-            "Set ECHORA_INDIC_FALLBACK=chatterbox to use a labelled Chatterbox fallback, "
-            "or fix the IndicF5 installation."
-        )
+        hint = (" Set ECHORA_INDIC_FALLBACK=chatterbox to fall back to Chatterbox Multilingual."
+                if route.fallback_backend else
+                " No other installed model can speak this language, so there is no fallback.")
+        raise ModelUnavailableError(f"IndicF5 is unavailable for '{lang_code}': {ind.error}.{hint}")
 
     raise ModelUnavailableError(f"No usable backend for language '{lang_code}'.")
 
 
 def get_model_status() -> dict:
-    """Return a dict describing the current readiness of all models."""
-    cb = _chatterbox_state
-    ind = _indicf5_state
+    """Readiness of all models (does not trigger loading)."""
+    cb, ind = _chatterbox_state, _indicf5_state
     return {
-        "chatterbox": {
-            "initialized": cb.initialized,
-            "available": cb.available,
-            "version": cb.version,
-            "error": cb.error or None,
-        },
-        "indicf5": {
-            "initialized": ind.initialized,
-            "available": ind.available,
-            "version": ind.version,
-            "error": ind.error or None,
-        },
+        "chatterbox": {"initialized": cb.initialized, "available": cb.available,
+                       "version": cb.version, "error": cb.error or None},
+        "indicf5": {"initialized": ind.initialized, "available": ind.available,
+                    "version": ind.version, "error": ind.error or None},
         "indic_fallback_mode": INDIC_FALLBACK_MODE,
+        "low_memory_mode": _low_memory(),
         "routes": {
-            code: {
-                "backend": cfg.backend.value,
-                "is_cloning": cfg.is_cloning,
-                "notes": cfg.notes,
-            }
+            code: {"backend": cfg.backend.value, "is_cloning": cfg.is_cloning,
+                   "fallback": cfg.fallback_backend.value if cfg.fallback_backend else None,
+                   "notes": cfg.notes}
             for code, cfg in LANGUAGE_ROUTES.items()
         },
     }

@@ -32,13 +32,21 @@ services:
       - "8000:7860"
     environment:
       - TRANSLATE_URL=http://libretranslate:5000/translate
-      - WHISPER_MODEL=base
+      - WHISPER_MODEL=large-v3-turbo
+      - TRANSLATE_PROVIDERS=gemini,google,libretranslate   # "libretranslate" = fully local
+      # Free key from https://aistudio.google.com/apikey for much better translation:
+      # - GEMINI_API_KEY=your-key
+      - ECHORA_SEPARATE_VOCALS=auto                 # Demucs voice/background split
+      - ECHORA_LOW_MEMORY=1                         # keep one TTS model in RAM at a time
+      # IndicF5 is gated on Hugging Face — accept its licence, then provide a token:
+      # - HF_TOKEN=hf_xxx
       - UPLOADS_DIR=/app/uploads
       - OUTPUTS_DIR=/app/outputs
       - MAX_UPLOAD_MB=200
       - MAX_VIDEO_DURATION_S=300
       - CORS_ORIGINS=http://localhost:5173,http://localhost:3000
-      # Uncomment to allow Chatterbox as an explicitly labelled fallback for Indian langs:
+      # Uncomment to let Hindi fall back to Chatterbox Multilingual if IndicF5 is unavailable
+      # (other Indian languages have no fallback — Chatterbox cannot speak them):
       # - ECHORA_INDIC_FALLBACK=chatterbox
       # Uncomment to re-enable legacy DSP mastering chain (for A/B testing only):
       # - ECHORA_MASTERING=1
@@ -46,7 +54,8 @@ services:
       - ./backend/uploads:/app/uploads
       - ./backend/outputs:/app/outputs
       - whisper_cache:/root/.cache/whisper
-      - hf_model_cache:/root/.cache/huggingface   # caches Chatterbox + IndicF5 between restarts
+      - hf_model_cache:/root/.cache/huggingface   # caches Whisper, Chatterbox + IndicF5 between restarts
+      - torch_cache:/root/.cache/torch            # caches the Demucs model
     depends_on:
       libretranslate:
         condition: service_healthy
@@ -55,3 +64,4 @@ services:
 volumes:
   whisper_cache:
   hf_model_cache:
+  torch_cache:

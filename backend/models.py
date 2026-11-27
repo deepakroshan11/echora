@@ -37,6 +37,8 @@ class Job(Base):
     detected_gender = Column(String, nullable=True)   # kept for backwards compat
     target_gender   = Column(String, nullable=True)   # kept for backwards compat
     acoustic_meta   = Column(String, nullable=True)   # JSON blob
+    transcript      = Column(String, nullable=True)   # what the speaker said (Whisper)
+    translated_text = Column(String, nullable=True)   # what the dub says
     created_at      = Column(DateTime, default=datetime.utcnow)
     completed_at    = Column(DateTime, nullable=True)
 
@@ -50,6 +52,8 @@ def init_db():
             "target_gender VARCHAR",
             "acoustic_meta VARCHAR",
             "stage VARCHAR",
+            "transcript VARCHAR",
+            "translated_text VARCHAR",
         ]
         for col_def in new_columns:
             col_name = col_def.split()[0]
@@ -69,12 +73,14 @@ def get_db():
         db.close()
 
 
-def create_job(db, target_lang: str, video_path: str, target_gender: str = "auto") -> Job:
+def create_job(
+    db, target_lang: str, video_path: str, target_gender: str = "auto", source_lang: str = "auto",
+) -> Job:
     job = Job(
         id=str(uuid.uuid4()),
         status="queued",
         stage="queued",
-        source_lang="auto",   # initialized to 'auto'; Whisper updates this upon audio detection
+        source_lang=source_lang or "auto",   # 'auto' is replaced by Whisper's detected language
         target_lang=target_lang,
         video_path=video_path,
         target_gender=target_gender,

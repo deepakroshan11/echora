@@ -9,14 +9,23 @@ Endpoints:
   GET  /model-status      — model readiness info
   GET  /health            — liveness probe
 """
-import asyncio
 import logging
 import os
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
+import sys
 from dotenv import load_dotenv
 load_dotenv()
+
+# Transcripts are in Tamil/Hindi/…; on Windows the console defaults to cp1252,
+# and a library print() of such text would raise UnicodeEncodeError mid-job.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    except Exception:
+        pass
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "4")
@@ -50,7 +59,7 @@ MAX_VIDEO_DURATION_S = int(os.environ.get("MAX_VIDEO_DURATION_S", "300"))       
 
 # ── Supported languages (must match model_router.LANGUAGE_ROUTES) ──────────────
 SUPPORTED_LANGUAGES = [
-    {"code": "en", "name": "English",    "cloning": True,  "model": "Chatterbox"},
+    {"code": "en", "name": "English",    "cloning": True,  "model": "Chatterbox Multilingual"},
     {"code": "ta", "name": "Tamil",      "cloning": True,  "model": "IndicF5"},
     {"code": "hi", "name": "Hindi",      "cloning": True,  "model": "IndicF5"},
     {"code": "te", "name": "Telugu",     "cloning": True,  "model": "IndicF5"},
@@ -59,6 +68,22 @@ SUPPORTED_LANGUAGES = [
     {"code": "mr", "name": "Marathi",    "cloning": True,  "model": "IndicF5"},
 ]
 SUPPORTED_LANG_CODES = {lang["code"] for lang in SUPPORTED_LANGUAGES}
+
+# Spoken (source) languages the user may pick; "auto" lets Whisper detect it.
+from services.transcribe import SOURCE_LANGUAGES, SOURCE_LANG_CODES  # noqa: E402
+
+# One job at a time by default: Whisper + a TTS model + Demucs already use
+# most of an 8 GB machine; parallel jobs would swap or crash.
+MAX_CONCURRENT_JOBS = max(1, int(os.environ.get("ECHORA_MAX_CONCURRENT_JOBS", "1")))
+_job_slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
+
+# Low-memory mode: keep only one big model in RAM at a time (ASR is freed before TTS).
+LOW_MEMORY = os.environ.get("ECHORA_LOW_MEMORY", "1").strip() not in ("0", "false", "off")
+
+# What to load at startup: comma list of whisper, chatterbox, indicf5 (or "none").
+# Low-memory mode loads nothing up front, so an idle server stays small.
+PRELOAD = {p.strip().lower() for p in os.environ.get(
+    "ECHORA_PRELOAD", "none" if LOW_MEMORY else "whisper").split(",") if p.strip()}
 
 # ── FastAPI app ────────────────────────────────────────────────────────────────
 app = FastAPI(
@@ -86,23 +111,20 @@ async def startup():
     init_db()
     logger.info("Database initialised.")
 
-    logger.info("Loading Whisper model…")
-    try:
-        import services.transcribe  # noqa: F401 — loads Whisper at import
-        logger.info("Whisper ready.")
-    except Exception as exc:
-        logger.error("Whisper load failed: %s", exc)
+    if "whisper" in PRELOAD:
+        try:
+            from services.transcribe import get_model
+            get_model()
+        except Exception as exc:
+            logger.error("Whisper load failed: %s", exc)
 
-    logger.info("Pre-loading synthesis models…")
+    # TTS models load on first use by default (set ECHORA_PRELOAD to change).
     try:
         from services.model_router import _load_chatterbox, _load_indicf5
-        cb = _load_chatterbox()
-        ind = _load_indicf5()
-        logger.info(
-            "Model status — Chatterbox: %s | IndicF5: %s",
-            "ready" if cb.available else f"UNAVAILABLE ({cb.error})",
-            "ready" if ind.available else f"UNAVAILABLE ({ind.error})",
-        )
+        for name, loader in (("chatterbox", _load_chatterbox), ("indicf5", _load_indicf5)):
+            if name in PRELOAD:
+                st = loader()
+                logger.info("%s: %s", name, "ready" if st.available else f"UNAVAILABLE ({st.error})")
     except Exception as exc:
         logger.error("Model pre-load failed: %s", exc)
 
@@ -118,8 +140,13 @@ async def health():
 
 @app.get("/languages")
 async def get_languages():
-    """Return the list of supported target languages."""
-    return {"languages": SUPPORTED_LANGUAGES}
+    """Return supported target languages and selectable spoken (source) languages."""
+    from services.lipsync import is_available as lipsync_available
+    return {
+        "languages": SUPPORTED_LANGUAGES,
+        "source_languages": SOURCE_LANGUAGES,
+        "lip_sync_available": lipsync_available(),
+    }
 
 
 @app.get("/model-status")
@@ -137,6 +164,9 @@ async def upload_video(
     background_tasks: BackgroundTasks,
     video: UploadFile = File(...),
     target_language: str = Form(...),
+    source_language: str = Form("auto"),   # spoken language; "auto" = let Whisper detect it
+    lip_sync: bool = Form(False),          # re-render the speakers' mouths with Wav2Lip (slower)
+    num_speakers: str = Form("auto"),      # how many people talk: "auto" or 1–6
     gender: str = Form("auto"),   # kept for API compatibility; not used for voice selection
     db: Session = Depends(get_db),
 ):
@@ -155,6 +185,18 @@ async def upload_video(
                 f"Supported: {sorted(SUPPORTED_LANG_CODES)}"
             ),
         )
+
+    source_language = (source_language or "auto").strip().lower()
+    if source_language not in SOURCE_LANG_CODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported source language '{source_language}'. Supported: {sorted(SOURCE_LANG_CODES)}",
+        )
+
+    speakers_raw = (num_speakers or "auto").strip().lower()
+    if speakers_raw not in ("auto", "1", "2", "3", "4", "5", "6"):
+        raise HTTPException(status_code=400, detail="num_speakers must be 'auto' or a number from 1 to 6.")
+    n_speakers = None if speakers_raw == "auto" else int(speakers_raw)
 
     # Validate content type (server-side — do not trust client MIME alone)
     ct = (video.content_type or "").lower()
@@ -236,12 +278,14 @@ async def upload_video(
         target_lang=target_language,
         video_path=video_path,
         target_gender=norm_gender,
+        source_lang=source_language,
     )
     job_id = job.id
-    logger.info("Job created: %s (target_lang=%s)", job_id, target_language)
+    logger.info("Job created: %s (%s → %s)", job_id, source_language, target_language)
 
     # Kick off pipeline
-    background_tasks.add_task(run_pipeline, job_id, video_path, target_language, norm_gender)
+    background_tasks.add_task(
+        run_pipeline, job_id, video_path, target_language, norm_gender, source_language, bool(lip_sync), n_speakers)
 
     warning = None
     if norm_gender in ("male", "female"):
@@ -274,6 +318,10 @@ async def get_status(job_id: str, db: Session = Depends(get_db)):
         "stage": getattr(job, "stage", None),
         "error_message": job.error_message,
         "acoustic_meta": acoustic_meta_obj,
+        "source_lang": job.source_lang,
+        "target_lang": job.target_lang,
+        "transcript": getattr(job, "transcript", None),
+        "translated_text": getattr(job, "translated_text", None),
         "created_at": job.created_at.isoformat() if job.created_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
     }
@@ -315,116 +363,232 @@ def _set_stage(db, job_id: str, stage: str):
         pass
 
 
-def run_pipeline(job_id: str, video_path: str, target_lang: str, gender: str = "auto"):
+def run_pipeline(
+    job_id: str, video_path: str, target_lang: str, gender: str = "auto", source_lang: str = "auto",
+    lip_sync: bool = False,
+    num_speakers: int | None = None,
+):
     """
-    Full dubbing pipeline — runs in a background thread via FastAPI BackgroundTasks.
+    Full dubbing pipeline — runs in a worker thread via FastAPI BackgroundTasks.
 
-    Steps:
-      1. Extract audio (ffmpeg → 16 kHz mono WAV)
-      2. Transcribe (Whisper → text + timestamps)
-      3. Translate (LibreTranslate / Google fallback)
-      4. Voice cloning (Chatterbox or IndicF5 conditioned on reference)
-      5. Remux (ffmpeg — tempo-adjust + onset delay + apad)
+      1. Extract audio      16 kHz mono (ASR) + 44.1 kHz stereo (separation / references)
+      2. Separate vocals    Demucs → clean voices stem + background stem
+      3. Who speaks when    sherpa-onnx diarization (pyannote segmentation + WeSpeaker)
+      4. Transcribe         Whisper (Tamil fine-tune / large-v3-turbo) → per-speaker timed script
+      5. Translate          Gemini (whole conversation, line by line) → Google → LibreTranslate
+      6. Voice cloning      one cloned voice per speaker (Chatterbox Multilingual / IndicF5)
+      7. Timeline + remux   every line placed where it was said; background mixed back in
+      8. Lip sync           (optional) each speaker's face follows that speaker's dubbed voice
     """
     from models import SessionLocal
+
     db = SessionLocal()
-
-    def _fail(msg: str, stage: str = ""):
-        logger.error("[%s] Pipeline error @ %s: %s", job_id, stage, msg)
-        update_job(db, job_id, status="error", error_message=msg[:2000], stage=stage)
-        db.close()
-
     try:
-        update_job(db, job_id, status="processing", stage="starting")
-        logger.info("[%s] Pipeline started (target_lang=%s).", job_id, target_lang)
-
-        # Step 1 — Extract audio
-        from services.video import extract_audio, replace_audio
-        _set_stage(db, job_id, "extracting_audio")
-        logger.info("[%s] Step 1/5: Extracting audio…", job_id)
-        audio_path = extract_audio(video_path)
-
-        # Step 2 — Transcribe
-        from services.transcribe import transcribe
-        _set_stage(db, job_id, "transcribing")
-        logger.info("[%s] Step 2/5: Transcribing…", job_id)
-        transcribe_res = transcribe(audio_path, source_lang="auto")
-        if len(transcribe_res) == 3:
-            original_text, detected_lang, speech_meta = transcribe_res
-        else:
-            original_text, detected_lang = transcribe_res
-            speech_meta = {"speech_start": 0.0, "speech_end": 0.0, "speech_duration": 0.0, "segments": []}
-
-        # Update detected source language in DB
-        update_job(db, job_id, source_lang=detected_lang)
-        logger.info("[%s] Detected language: %s | Transcript: %s…", job_id, detected_lang, original_text[:80])
-
-        # Step 3 — Translate
-        from services.translate import translate
-        _set_stage(db, job_id, "translating")
-        logger.info("[%s] Step 3/5: Translating %s → %s…", job_id, detected_lang, target_lang)
-        translated_text = translate(original_text, source_lang=detected_lang, target_lang=target_lang)
-        logger.info("[%s] Translation: %s…", job_id, translated_text[:80])
-
-        # Step 4 — Voice cloning
-        from services.voice_clone import clone_and_speak
-        _set_stage(db, job_id, "synthesizing")
-        logger.info("[%s] Step 4/5: Synthesizing cloned audio…", job_id)
-        dubbed_wav, profile = clone_and_speak(
-            reference_audio_path=audio_path,
-            text=translated_text,
-            target_lang=target_lang,
-            requested_gender=gender,
-            speech_meta=speech_meta,
-        )
-
-        logger.info(
-            "[%s] Synthesis complete — backend=%s, is_cloning=%s, model=%s",
-            job_id, profile.get("backend"), profile.get("is_cloning"), profile.get("model_version"),
-        )
-
-        # Step 5 — Remux
-        _set_stage(db, job_id, "assembling_video")
-        logger.info("[%s] Step 5/5: Remuxing video + dubbed audio…", job_id)
-        output_path = replace_audio(
-            video_path=video_path,
-            new_audio_path=dubbed_wav,
-            speech_start=speech_meta.get("speech_start", 0.0),
-            speech_dur=speech_meta.get("speech_duration", 0.0),
-        )
-
-        import json
-        acoustic_meta_str = json.dumps({
-            "f0": profile.get("f0"),
-            "pitch_range": profile.get("pitch_range"),
-            "voiced_fraction": profile.get("voiced_fraction"),
-            "presentation": profile.get("presentation"),
-            "presentation_confidence": profile.get("presentation_confidence"),
-            "presentation_note": profile.get("presentation_note"),
-            "ref_duration": profile.get("ref_duration"),
-            "backend": profile.get("backend"),
-            "is_cloning": profile.get("is_cloning"),
-            "model_version": profile.get("model_version"),
-            "fallback_used": profile.get("fallback_used"),
-            "fallback_reason": profile.get("fallback_reason"),
-            "speech_start": speech_meta.get("speech_start", 0.0),
-            "speech_duration": speech_meta.get("speech_duration", 0.0),
-        })
-
-        update_job(
-            db,
-            job_id,
-            status="complete",
-            stage="complete",
-            output_path=output_path,
-            acoustic_meta=acoustic_meta_str,
-            completed_at=datetime.utcnow(),
-        )
-        logger.info("[%s] Pipeline complete → '%s'.", job_id, output_path)
-
+        with _job_slots:   # jobs beyond the limit wait here with stage="queued"
+            _run_pipeline_steps(db, job_id, video_path, target_lang, gender, source_lang, lip_sync, num_speakers)
     except Exception as exc:
-        _fail(str(exc))
-        return
-
+        job = get_job(db, job_id)
+        stage = getattr(job, "stage", "") if job else ""
+        logger.exception("[%s] Pipeline error @ %s", job_id, stage)
+        try:
+            update_job(db, job_id, status="error", error_message=str(exc)[:2000], stage=stage)
+        except Exception:
+            pass
     finally:
         db.close()
+
+
+def _merge_intervals(spans) -> list:
+    out: list[list[float]] = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1] + 0.05:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [(round(a, 3), round(b, 3)) for a, b in out]
+
+
+def _run_pipeline_steps(db, job_id, video_path, target_lang, gender, source_lang, lip_sync=False,
+                        num_speakers=None):
+    import json
+    import tempfile
+
+    import librosa
+    import numpy as np
+    import soundfile as sf
+
+    from services.diarize import diarize, is_enabled as diarization_enabled
+    from services.script import build_script, speaker_intervals
+    from services.separate import separate_vocals
+    from services.timeline import plan_timeline, render_timeline
+    from services.transcribe import model_name as asr_model_name, release_model as release_asr_model, transcribe
+    from services.translate import translate_script
+    from services.video import extract_audio, get_duration, replace_audio
+    from services.voice_clone import conservative_post_process, dub_script
+
+    update_job(db, job_id, status="processing", stage="starting")
+    logger.info("[%s] Pipeline started (%s → %s, speakers=%s).", job_id, source_lang, target_lang,
+                num_speakers or "auto")
+    tmp_files: list[str] = []
+
+    # 1 — Extract audio
+    _set_stage(db, job_id, "extracting_audio")
+    asr_wav = extract_audio(video_path)
+    hq_wav = extract_audio(video_path, sample_rate=44100, channels=2)
+
+    # 2 — Separate the voices from music / ambience
+    _set_stage(db, job_id, "separating_vocals")
+    stems = separate_vocals(hq_wav, UPLOADS_DIR, stem=Path(video_path).stem)
+    voice_wav = stems["vocals"] if stems else hq_wav
+    background_wav = stems["background"] if stems else None
+    if stems:   # Whisper and diarization are also more accurate on the clean vocal stem
+        asr_wav = extract_audio(stems["vocals"], output_wav=os.path.splitext(stems["vocals"])[0] + "_16k.wav")
+
+    # 3 — Who speaks when
+    _set_stage(db, job_id, "identifying_speakers")
+    turns, diar_note = [], None
+    if num_speakers == 1:
+        diar_note = "1 speaker (set by user)"
+    elif diarization_enabled():
+        try:
+            turns = diarize(asr_wav, num_speakers)
+        except Exception as exc:
+            logger.exception("[%s] Speaker diarization failed — treating the video as one speaker.", job_id)
+            diar_note = f"failed: {str(exc)[:200]}"
+    else:
+        diar_note = "unavailable (pip install sherpa-onnx)"
+
+    # 4 — Transcribe and build the per-speaker script
+    _set_stage(db, job_id, "transcribing")
+    if LOW_MEMORY:
+        from services.model_router import release_all as release_tts_models
+        release_tts_models()   # a TTS model left over from the previous job
+    original_text, detected_lang, speech_meta = transcribe(asr_wav, source_lang=source_lang, turns=turns)
+    asr_name = asr_model_name()
+    script = build_script(speech_meta, turns)
+    if not script:
+        raise RuntimeError("No speech was found in the video.")
+    n_speakers = len({ln["speaker"] for ln in script})
+    update_job(db, job_id, source_lang=detected_lang, transcript=original_text)
+    if LOW_MEMORY:
+        release_asr_model()   # Whisper + a TTS model do not fit together in ~8 GB RAM
+    logger.info("[%s] %s, %d speaker(s), %d line(s): %s…", job_id, detected_lang, n_speakers, len(script),
+                original_text[:80])
+
+    # 5 — Translate line by line (the whole conversation as context)
+    _set_stage(db, job_id, "translating")
+    tr = translate_script(script, detected_lang, target_lang, audio_path=asr_wav)
+    for ln in script:
+        got = tr["lines"].get(ln["id"]) or {}
+        ln["translation"] = got.get("translation", "")
+        ln["corrected"] = got.get("corrected")
+    translated_text = " ".join(ln["translation"] for ln in script if ln["translation"])
+    update_job(db, job_id, translated_text=translated_text)
+    logger.info("[%s] Translation (%s): %s…", job_id, tr["provider"], translated_text[:80])
+
+    # 6 — One cloned voice per speaker
+    _set_stage(db, job_id, "synthesizing")
+    dub = dub_script(script, {ln["id"]: ln["translation"] for ln in script}, voice_wav, target_lang, detected_lang)
+    if LOW_MEMORY:
+        # Free the TTS model now, so the server does not sit on ~3–6 GB between jobs.
+        from services.model_router import release_all as release_tts_models
+        release_tts_models()
+    if not dub["clips"]:
+        raise RuntimeError("Nothing to dub: every translated line was empty.")
+
+    # 7 — Put each line back where it was said, then remux
+    _set_stage(db, job_id, "assembling_video")
+    video_dur = get_duration(video_path)
+    sr = dub["sr"]
+    plan, end_s = plan_timeline(
+        [{"id": c["id"], "start": c["start"], "end": c["end"], "dur": len(c["audio"]) / c["sr"]} for c in dub["clips"]],
+        video_dur,
+    )
+    total_s = max(video_dur, end_s + 0.05)
+    mix, per_speaker, dub_spans = render_timeline(dub["clips"], plan, sr, total_s)
+    rms_before = float(np.sqrt(np.mean(mix ** 2))) + 1e-9
+    mix = conservative_post_process(mix, sr)
+    gain = float(np.sqrt(np.mean(mix ** 2))) / rms_before
+    fd, dubbed_wav = tempfile.mkstemp(suffix="_dub.wav", dir=OUTPUTS_DIR)
+    os.close(fd)
+    tmp_files.append(dubbed_wav)
+    sf.write(dubbed_wav, mix, sr, subtype="PCM_16")
+    output_path = replace_audio(video_path=video_path, new_audio_path=dubbed_wav,
+                                background_path=background_wav, prealigned=True)
+
+    # 8 — Lip sync (optional). A failure keeps the un-synced dub instead of failing the job.
+    lip_info = None
+    if lip_sync:
+        _set_stage(db, job_id, "lip_syncing")
+        from services.lipsync import lip_sync as run_lip_sync
+        synced_path = os.path.splitext(output_path)[0] + "_lipsync.mp4"
+        try:
+            speakers_in = []
+            for spk, track in per_speaker.items():
+                fd, p16 = tempfile.mkstemp(suffix=f"_s{spk}_16k.wav", dir=OUTPUTS_DIR)
+                os.close(fd)
+                tmp_files.append(p16)
+                sf.write(p16, librosa.resample(track * gain, orig_sr=sr, target_sr=16000), 16000, subtype="PCM_16")
+                original = speaker_intervals(script, spk)
+                speakers_in.append({"speaker": spk, "voice_wav": p16, "talk_intervals": original,
+                                    "active_intervals": _merge_intervals(original + dub_spans.get(spk, []))})
+            lip_info = run_lip_sync(output_path, synced_path, speakers_in)
+            os.replace(synced_path, output_path)
+        except Exception as exc:
+            logger.exception("[%s] Lip sync failed — keeping the dub without it.", job_id)
+            lip_info = {"error": str(exc)[:500]}
+            if os.path.exists(synced_path):
+                try:
+                    os.remove(synced_path)
+                except OSError:
+                    pass
+
+    for p in tmp_files:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+    profiles = dub["speakers"]
+    main = max(profiles, key=lambda s: profiles[s].get("talk_seconds", 0))
+    profile = profiles[main]
+    placed = {p["id"]: p for p in plan}
+    meta = {k: profile.get(k) for k in (
+        "f0", "pitch_range", "voiced_fraction", "presentation", "presentation_confidence",
+        "presentation_note", "ref_duration", "ref_selection", "ref_window", "ref_confidence",
+    )}
+    meta.update({
+        "backend": dub["backend"], "is_cloning": dub["is_cloning"], "model_version": dub["model_version"],
+        "fallback_used": bool(dub["fallback_reason"]), "fallback_reason": dub["fallback_reason"],
+        "synthesis_params": dub["synthesis_params"],
+        "speech_start": speech_meta.get("speech_start", 0.0),
+        "speech_duration": speech_meta.get("speech_duration", 0.0),
+        "language_probability": speech_meta.get("language_probability"),
+        "language_forced": speech_meta.get("language_forced"),
+        "asr_model": asr_name,
+        "translation_provider": tr["provider"],
+        "corrected_transcript": " ".join(ln["corrected"] for ln in script if ln.get("corrected")) or None,
+        "translation_fallback_errors": tr.get("fallback_errors") or None,
+        "vocal_separation": stems["model"] if stems else None,
+        "diarization": diar_note or f"{n_speakers} speaker(s) found",
+        "num_speakers": n_speakers,
+        "speakers": [
+            {"speaker": s + 1, "talk_seconds": p.get("talk_seconds"), "voice": p.get("voice"),
+             "presentation": p.get("presentation"), "f0": p.get("f0"), "ref_duration": p.get("ref_duration")}
+            for s, p in sorted(profiles.items())
+        ],
+        "script": [
+            {"id": ln["id"], "speaker": ln["speaker"] + 1, "start": ln["start"], "end": ln["end"],
+             "text": ln["text"], "corrected": ln.get("corrected"), "translation": ln["translation"],
+             "dub_at": placed.get(ln["id"], {}).get("at"), "tempo": placed.get(ln["id"], {}).get("tempo")}
+            for ln in script
+        ],
+        "lip_sync": lip_info,
+    })
+
+    update_job(
+        db, job_id,
+        status="complete", stage="complete", output_path=output_path,
+        acoustic_meta=json.dumps(meta, ensure_ascii=False), completed_at=datetime.utcnow(),
+    )
+    logger.info("[%s] Pipeline complete → '%s'.", job_id, output_path)

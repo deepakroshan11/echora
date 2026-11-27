@@ -22,18 +22,41 @@ requests>=2.31.0
 ffmpeg-python>=0.2.0
 soundfile>=0.12.1
 scipy>=1.11.0,<2.0.0
-torchaudio>=2.2.0
+torch==2.6.0            # chatterbox-tts pins this; newer x-transformers/ema-pytorch would upgrade it
+torchaudio==2.6.0
 
 # ── Transcription ──────────────────────────────────────────────────────────────
+# faster-whisper runs large-v3-turbo (int8) on CPU; openai-whisper is the fallback engine.
+faster-whisper>=1.1.0
 openai-whisper>=20240930
+
+# ── Voice / background separation (Demucs htdemucs) ───────────────────────────
+demucs>=4.0.1
 
 # ── Voice cloning — English ────────────────────────────────────────────────────
 chatterbox-tts>=0.1.7
 
 # ── Voice cloning — Indian languages (IndicF5) ────────────────────────────────
-# IndicF5 uses the HuggingFace transformers text-to-speech pipeline.
-# Model card: https://huggingface.co/ai4bharat/IndicF5
-transformers>=4.40.0,<5.0.0
+# IndicF5 weights are loaded into the f5-tts model classes. Install f5-tts itself
+# WITHOUT its dependencies (it would pull gradio/wandb and upgrade starlette/torch):
+#     pip install --no-deps f5-tts==1.2.0
+# Its inference-time dependencies are listed here.
+# Model card (gated — accept the licence and set HF_TOKEN): https://huggingface.co/ai4bharat/IndicF5
+vocos>=0.1.0
+x-transformers>=1.31.14,<2.30
+torchdiffeq>=0.2.4
+ema-pytorch>=0.5.2,<0.8
+pydub>=0.25.1
+rjieba>=0.1.11
+safetensors>=0.4.0
+
+# ── Multi-speaker: who spoke when (pyannote segmentation + WeSpeaker, ONNX) ───
+sherpa-onnx>=1.10.0
+
+# ── Lip sync (optional, Wav2Lip on CPU) — face detection + video frames ───────
+# Wav2Lip weights are downloaded on first use and verified by SHA-256.
+# Wav2Lip is licensed for personal / research / non-commercial use only.
+opencv-python-headless>=4.8,<4.12
 
 # ── Audio analysis (speaker profiling) ────────────────────────────────────────
 librosa>=0.10.0,<0.12.0
