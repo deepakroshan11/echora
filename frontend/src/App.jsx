@@ -39,16 +39,9 @@ function Toggle({ id, checked, onChange, label, hint }) {
 }
 
 export default function App() {
-  // Cinematic opening: once per browser session, skipped for reduced motion
-  const [splash, setSplash] = useState(() => {
-    try {
-      return !sessionStorage.getItem("echora-intro") && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    } catch { return false; }
-  });
-  const endSplash = useCallback(() => {
-    try { sessionStorage.setItem("echora-intro", "1"); } catch { /* private mode */ }
-    setSplash(false);
-  }, []);
+  // Cinematic opening on every page load (tap to skip)
+  const [splash, setSplash] = useState(true);
+  const endSplash = useCallback(() => setSplash(false), []);
   // options
   const [targets, setTargets] = useState(FALLBACK_TARGETS);
   const [sources, setSources] = useState(FALLBACK_SOURCES);
