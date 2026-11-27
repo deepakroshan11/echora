@@ -1,122 +1,71 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
+import { Logo } from "./Brand";
 
 /*
- * Cinematic opening — "retro vinyl" title sequence.
- * dark screen → record thrown in & spinning → ECHORA reveal (flips to தமிழ்)
- * → tonearm drops → ivory burst from the record → zoom toward the viewer.
- * Click / tap skips straight to the burst.
+ * Opening splash: a film clapperboard snaps ("Action!"), speech bubbles in
+ * Indian languages burst out of the scene, fly back in, and the clapperboard
+ * turns into the Echora logo before the wordmark bounces in.
+ * Tap anywhere to skip.
  */
-const T = { arm: 1700, flip: 1800, hit: 2150, unflip: 2900, zoom: 3350, gone: 4150 };
+const BUBBLES = [
+  { text: "வணக்கம்", x: -150, y: -110 },
+  { text: "नमस्ते", x: 150, y: -120 },
+  { text: "హలో", x: -175, y: 40 },
+  { text: "ನಮಸ್ಕಾರ", x: 165, y: 55 },
+  { text: "Hello", x: 0, y: -175 },
+];
 
 export default function Splash({ onDone }) {
-  const [phase, setPhase] = useState({ arm: false, flip: false, ivory: false, zoom: false, gone: false });
-  const timers = useRef([]);
-  const waveRef = useRef(null);
-  const stageRef = useRef(null);
-  const [burstAt, setBurstAt] = useState({ x: "50%", y: "40%" });
-
-  const set = (patch) => setPhase((p) => ({ ...p, ...patch }));
-
-  const hit = () => {
-    const r = stageRef.current?.getBoundingClientRect();
-    if (r) setBurstAt({ x: `${r.left + r.width / 2}px`, y: `${r.top + r.height / 2}px` });
-    set({ arm: true, ivory: true });
-  };
+  const [leaving, setLeaving] = useState(false);
 
   useEffect(() => {
-    const at = (ms, fn) => timers.current.push(setTimeout(fn, ms));
-    at(T.arm, () => set({ arm: true }));
-    at(T.flip, () => set({ flip: true }));
-    at(T.hit, hit);
-    at(T.unflip, () => set({ flip: false }));
-    at(T.zoom, () => set({ zoom: true }));
-    at(T.gone, () => set({ gone: true }));
-    at(T.gone + 650, onDone);
-    const list = timers.current;
-    return () => list.forEach(clearTimeout);
+    const a = setTimeout(() => setLeaving(true), 2900);
+    const b = setTimeout(onDone, 3500);
+    return () => { clearTimeout(a); clearTimeout(b); };
   }, [onDone]);
 
-  // live waveform under the tagline
-  useEffect(() => {
-    const cv = waveRef.current;
-    if (!cv) return undefined;
-    const cx = cv.getContext("2d");
-    let raf, t = 0;
-    const draw = () => {
-      const w = (cv.width = cv.clientWidth * 2), h = (cv.height = cv.clientHeight * 2);
-      cx.clearRect(0, 0, w, h);
-      [["rgba(239,133,87,0.9)", 1], ["rgba(234,230,222,0.45)", 0.6]].forEach(([c, amp], k) => {
-        cx.beginPath();
-        for (let x = 0; x <= w; x += 4) {
-          const env = Math.sin((x / w) * Math.PI);
-          const y = h / 2 + Math.sin(x * 0.025 + t * (k ? -1.4 : 2)) * Math.sin(x * 0.007 + t) * env * h * 0.38 * amp;
-          x ? cx.lineTo(x, y) : cx.moveTo(x, y);
-        }
-        cx.strokeStyle = c;
-        cx.lineWidth = 3;
-        cx.stroke();
-      });
-      t += 0.05;
-      raf = requestAnimationFrame(draw);
-    };
-    draw();
-    return () => cancelAnimationFrame(raf);
-  }, []);
-
-  const skip = () => {
-    timers.current.forEach(clearTimeout);
-    set({ flip: false });
-    hit();
-    setTimeout(() => set({ zoom: true }), 450);
-    setTimeout(() => set({ gone: true }), 1150);
-    setTimeout(onDone, 1750);
-  };
-
-  const cls = ["cine", phase.arm && "armdown", phase.flip && "flip", phase.ivory && "ivory", phase.zoom && "zoom", phase.gone && "gone"]
-    .filter(Boolean).join(" ");
+  const skip = () => { setLeaving(true); setTimeout(onDone, 550); };
 
   return (
-    <div className={cls} onClick={skip} role="presentation" style={{ "--bx": burstAt.x, "--by": burstAt.y }}>
-      <div className="cine-burst" />
-      <div className="cine-grain" />
-      {["tl", "tr", "bl", "br"].map((c) => <div key={c} className={`cine-corner ${c}`} />)}
-      <div className="cine-hline top" />
-      <div className="cine-hline bot" />
-      <div className="cine-side left">Echora · Dubbing Engine</div>
-      <div className="cine-side right">v3 · 2026</div>
+    <div className={`bms ${leaving ? "bms-out" : ""}`} onClick={skip} role="presentation">
+      <div className="bms-stage">
+        {/* sound rings from the clap */}
+        <span className="bms-ring" /><span className="bms-ring r2" />
 
-      <div className="cine-content">
-        <div className="cine-eyebrow">AI Video Dubbing · Est. 2026</div>
-
-        <div className="vinyl-stage" ref={stageRef}>
-          <div className="vinyl-rec">
-            <div className="vinyl-ring" /><div className="vinyl-ring" /><div className="vinyl-ring" />
-            <div className="vinyl-disc" />
-            <div className="vinyl-sheen" />
-            <div className="vinyl-label">
-              <div className="vinyl-label-logo">ECHO</div>
-              <div className="vinyl-label-sub">RA</div>
-              <div className="vinyl-hole" />
-            </div>
-          </div>
-          <div className="vinyl-arm" />
-        </div>
-
-        <div className="cine-logo" aria-label="Echora">
-          <span className="cine-flip" aria-hidden="true">
-            <span className="cine-face">ECHORA</span>
-            <span className="cine-face cine-back">தமிழ்</span>
+        {/* speech bubbles flying out and back */}
+        {BUBBLES.map((b, i) => (
+          <span key={b.text} className="bms-bubble"
+            style={{ "--x": `${b.x}px`, "--y": `${b.y}px`, animationDelay: `${0.75 + i * 0.06}s` }}>
+            {b.text}
           </span>
-          <div className="cine-logo-line" />
-        </div>
-        <div className="cine-tagline">Your Voice — Every Language</div>
-        <canvas ref={waveRef} className="cine-wave" />
+        ))}
+
+        {/* clapperboard → logo */}
+        <svg className="bms-clap" viewBox="0 0 120 100" aria-hidden="true">
+          <g className="bms-clap-arm">
+            <rect x="8" y="14" width="104" height="18" rx="3" fill="var(--bg)" />
+            {[0, 1, 2, 3, 4].map((k) => (
+              <path key={k} d={`M${16 + k * 20} 14h10l-8 18h-10z`} fill="var(--ink)" />
+            ))}
+          </g>
+          <rect x="8" y="36" width="104" height="56" rx="5" fill="var(--bg)" />
+          <rect x="8" y="36" width="104" height="12" fill="var(--ink)" />
+          {[0, 1, 2, 3, 4].map((k) => (
+            <path key={k} d={`M${18 + k * 20} 36h10l-8 12h-10z`} fill="var(--bg)" />
+          ))}
+          <rect x="20" y="58" width="50" height="6" rx="3" fill="var(--primary)" opacity="0.5" />
+          <rect x="20" y="70" width="34" height="6" rx="3" fill="var(--primary)" opacity="0.35" />
+          <circle cx="92" cy="72" r="9" fill="var(--accent)" />
+        </svg>
+        <div className="bms-logo"><Logo size={96} /></div>
       </div>
 
-      <div className="cine-bottom">
-        <span>Echora · Voice Dubbing Studio</span>
-        <span>Tap to skip</span>
+      <div className="bms-word" aria-label="Echora">
+        {"ECHORA".split("").map((ch, i) => (
+          <span key={i} style={{ animationDelay: `${1.75 + i * 0.06}s` }}>{ch}</span>
+        ))}
       </div>
+      <p className="bms-tag">Your voice · every language</p>
     </div>
   );
 }
