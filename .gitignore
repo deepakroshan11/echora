@@ -18,3 +18,8 @@ backend/outputs/
 Thumbs.db
 scratch_voxai/
 
+
+# tooling
+.pytest_cache/
+*.log
+.vscode/
