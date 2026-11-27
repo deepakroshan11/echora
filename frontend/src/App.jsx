@@ -180,7 +180,7 @@ export default function App() {
 
   return (
     <div className="page">
-      <header className="masthead">
+      <header className="intro">
         <div className="brand">
           <Logo />
           <span className="brand-name">Echora</span>
@@ -191,6 +191,11 @@ export default function App() {
           <span className="accent">language</span>
         </h1>
         <Greeting />
+        <ul className="intro-points">
+          <li><b>Your own voice</b> cloned into 7 languages</li>
+          <li><b>Every speaker</b> keeps their own voice</li>
+          <li><b>Edit the script</b> before it is spoken</li>
+        </ul>
       </header>
 
       <main className="panel">
