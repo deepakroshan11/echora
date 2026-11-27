@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchLanguages, getDownloadUrl, getJobStatus, submitScript, uploadVideo } from "./api";
 import CameraRecorder from "./components/CameraRecorder";
 import ScriptEditor, { SpeakerTag, fmtTime } from "./components/ScriptEditor";
-import { Greeting, Logo } from "./components/Brand";
+import { Greeting, Logo, Splash } from "./components/Brand";
 import StageArt from "./components/StageArt";
 import LanguageQuiz from "./components/LanguageQuiz";
 
@@ -38,6 +38,16 @@ function Toggle({ id, checked, onChange, label, hint }) {
 }
 
 export default function App() {
+  // Cinematic opening: once per browser session, skipped for reduced motion
+  const [splash, setSplash] = useState(() => {
+    try {
+      return !sessionStorage.getItem("echora-intro") && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    } catch { return false; }
+  });
+  const endSplash = useCallback(() => {
+    try { sessionStorage.setItem("echora-intro", "1"); } catch { /* private mode */ }
+    setSplash(false);
+  }, []);
   // options
   const [targets, setTargets] = useState(FALLBACK_TARGETS);
   const [sources, setSources] = useState(FALLBACK_SOURCES);
@@ -179,7 +189,8 @@ export default function App() {
   const mins = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`;
 
   return (
-    <div className="page">
+    <div className={`page ${splash ? "is-intro" : "is-ready"}`}>
+      {splash && <Splash onDone={endSplash} />}
       <header className="intro">
         <div className="brand">
           <Logo />

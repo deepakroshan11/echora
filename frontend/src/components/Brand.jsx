@@ -13,6 +13,27 @@ export function Logo({ size = 44 }) {
   );
 }
 
+/** Opening title card: logo, letter-by-letter wordmark, then a curtain wipe. */
+export function Splash({ onDone }) {
+  const [leaving, setLeaving] = useState(false);
+  useEffect(() => {
+    const a = setTimeout(() => setLeaving(true), 2000);
+    const b = setTimeout(onDone, 2700);
+    return () => { clearTimeout(a); clearTimeout(b); };
+  }, [onDone]);
+  return (
+    <div className={`splash ${leaving ? "splash-out" : ""}`} onClick={onDone} role="presentation">
+      <div className="splash-logo"><Logo size={84} /></div>
+      <div className="splash-word" aria-label="Echora">
+        {"ECHORA".split("").map((ch, i) => (
+          <span key={i} style={{ animationDelay: `${0.45 + i * 0.07}s` }}>{ch}</span>
+        ))}
+      </div>
+      <p className="splash-tag">Your voice · every language</p>
+    </div>
+  );
+}
+
 const GREETINGS = [
   { text: "வணக்கம்", lang: "Tamil" },
   { text: "नमस्ते", lang: "Hindi" },

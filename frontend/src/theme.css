@@ -391,6 +391,39 @@ select:hover { border-color: var(--primary); }
 .quiz-result { margin-top: 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 14px; animation: rise 0.3s ease both; }
 .quiz-result .link { color: var(--accent); }
 
+/* ── Cinematic opening ── */
+.splash {
+  position: fixed; inset: 0; z-index: 50; background: var(--primary); color: var(--bg);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+  clip-path: inset(0 0 0 0); transition: clip-path 0.7s cubic-bezier(0.77, 0, 0.18, 1);
+  cursor: pointer;
+}
+.splash-out { clip-path: inset(0 0 100% 0); }
+.splash-logo { animation: logo-in 0.7s cubic-bezier(0.2, 1.4, 0.4, 1) both; }
+.splash-logo .logo rect:first-child { fill: var(--bg); }
+.splash-logo .logo path { fill: var(--primary); }
+@keyframes logo-in { from { transform: scale(0.3) rotate(-12deg); opacity: 0; } to { transform: none; opacity: 1; } }
+.splash-word { display: flex; overflow: hidden; font: 900 clamp(48px, 12vw, 120px) / 1 var(--font-display); font-stretch: 115%; letter-spacing: 0.04em; }
+.splash-word span { display: inline-block; animation: letter-up 0.6s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+.splash-word span:nth-child(even) { color: var(--accent); }
+@keyframes letter-up { from { transform: translateY(110%); opacity: 0; } to { transform: none; opacity: 1; } }
+.splash-tag { margin: 0; font-size: 13px; letter-spacing: 0.3em; text-transform: uppercase; opacity: 0; animation: rise 0.6s 1.1s ease both; }
+
+/* page entrance after the splash */
+.is-ready .intro { animation: card-in 0.8s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+.is-ready .headline span { animation: rise 0.7s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+.is-ready .headline span:nth-child(1) { animation-delay: 0.25s; }
+.is-ready .headline span:nth-child(2) { animation-delay: 0.38s; }
+.is-ready .headline span:nth-child(3) { animation-delay: 0.51s; }
+.is-ready .intro-points li { animation: rise 0.6s both; }
+.is-ready .intro-points li:nth-child(1) { animation-delay: 0.7s; }
+.is-ready .intro-points li:nth-child(2) { animation-delay: 0.8s; }
+.is-ready .intro-points li:nth-child(3) { animation-delay: 0.9s; }
+.is-ready .panel { animation: panel-in 0.9s 0.2s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+.is-intro .intro, .is-intro .panel { opacity: 0; }
+@keyframes card-in { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: none; } }
+@keyframes panel-in { from { opacity: 0; transform: translateY(40px); } to { opacity: 1; transform: none; } }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
   .art-word:first-child { opacity: 1; }
